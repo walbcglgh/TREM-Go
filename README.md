@@ -8,40 +8,70 @@
 ## 這是什麼
 
 TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（舊版、已停止維護）出發，
-以 Rust 重新實作 [ExpTechTW/TREM-Lite](https://github.com/ExpTechTW/TREM-Lite) 的各項功能：
+以 Rust 重新實作 [ExpTechTW/TREM-Lite](https://github.com/ExpTechTW/TREM-Lite) 的資料邏輯與功能，
+介面與音效則盡量沿用 TREM-Tauri 舊版的設計。
 
-- 即時測站震度（RTS）
-- 強震即時警報（EEW）
-- 震度速報
-- 地震報告
+目前已完成的項目：
 
-介面與音效沿用 TREM-Tauri 舊版的設計。
+- 新版 API 資料層與 headless CLI：`/api/v1/sse` 四個 topic、base64+gzip payload、震度換算
+- egui 桌面介面：自繪向量地圖、測站震度、EEW 資訊卡、最大觀測震度列表、所在地預估卡
+- TREM-Lite EEW 生命週期：只收 CWA、serial 遞增才更新、逾時與取消、多場輪播
+- 地震學運算：P/S 走時表、衰減預估、波前圓、S 波影響範圍、震央叉叉
+- 舊版 Tauri 音效、桌面通知、視窗焦點／置頂／閃爍行為
+- TOML 設定檔、日誌、單一實例、開機自啟、系統匣
+
+震度速報 XML、地震報告、重播、PiP、自動更新與 CLF 機率顯示仍在 P5 排程中。
 
 ## 進度
 
 - [x] P0 專案骨架與 CI
-- [ ] P1 資料層與 headless CLI
-- [ ] P2 介面
-- [ ] P3 警報體驗
-- [ ] P4 桌面整合
-- [ ] P5 進階功能
+- [x] P1 資料層與 headless CLI
+- [x] P2 介面
+- [x] P3 警報體驗
+- [x] P4 桌面整合
+- [ ] P5 進階功能（進行中）
 
 ## 架構
 
 | crate | 用途 |
 |---|---|
-| `trem-core` | 資料層：SSE 串流、API 客戶端、震度換算。不含 UI 依賴 |
+| `trem-core` | 資料層：新版 SSE 串流、API 客戶端、震度換算、地震學工具。不含 UI 依賴 |
 | `trem-cli` | headless CLI |
+| `trem-go` | egui/eframe 桌面程式：地圖、EEW 卡片、音效、通知、系統匣、設定檔 |
+
+## 桌面功能與設定檔
+
+第一次啟動會在平台設定目錄建立 `TREM-Go/config.toml`：
+
+- Windows：`%APPDATA%\TREM-Go\config.toml`
+- macOS：`~/Library/Application Support/TREM-Go/config.toml`
+- Linux：`$XDG_CONFIG_HOME/TREM-Go/config.toml`（通常是 `~/.config/TREM-Go/config.toml`）
+
+設定檔分成 `audio`、`behavior`、`location` 三節。預設所在地是鄉鎮代碼 `100`（臺北市中正區），
+可在 `[location]` 改成 `region.json` 的鄉鎮代碼；空字串會關閉所在地預估卡。
+
+其他行為包含：
+
+- 預警時自動聚焦／閃爍視窗（可關）
+- 預警時暫時置頂（可關）
+- 關閉視窗時縮到系統匣而不是結束（預設開啟）
+- 開機自動啟動（預設關閉）
+- 系統匣支援「顯示／隱藏」與「結束 TREM-Go」
+
+音效直接嵌入執行檔，沿用 TREM-Tauri 舊版 `trem_default` 的 `cwa.wav`、`update.wav`
+與 `cancel.wav`；`update.wav` 音量為 0.6，其餘為 1.0。
 
 ## 資料授權與來源標示
 
 **資料來源：ExpTech Studio TREM（<https://exptech.dev>）**
 
+API 以 [官方文件](https://exptech.dev/docs/api/start) 與 TREM-Lite 最新版實作為準，不使用舊版 API。
+
 - 本專案為非官方軟體，顯示的資訊**以中央氣象署發布為準**
 - TREM-net 資料**不可商用**；商業使用需另行向 ExpTech 申請
 - 請勿經由伺服器轉發資料 —— 讓使用者直接連線 API
 
-## 第三方資產（規劃沿用）
+## 第三方資產
 
 | 資產 | 來源 | 授權 |
 |---|---|---|
@@ -50,15 +80,26 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 | 地圖邊界資料 | TREM-Tauri | AGPL-3.0 |
 | 震度預估模型 | [TDN-IntensityGMM-TW](https://huggingface.co/walbcglgh/TDN-IntensityGMM-TW) | Apache-2.0 |
 
-## 開發
+## 開發與 CI
 
-編譯與測試一律在 GitHub Actions 進行，不需在本機安裝 Rust 工具鏈：
+編譯、格式化檢查、Clippy 與測試**一律在 GitHub Actions 進行**，請不要在本機跑 `cargo build/test`。
+CI 會在 Linux、macOS、Windows 三個平台執行：
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+另外還有一個 live API smoke job，直接連線新版 SSE 確認四個 topic 仍可正常解碼。
+
+## 目前限制
+
+- `trem.intensity.v1` 震度速報 XML 尚未解析接上
+- `eq.report.v1` 地震報告與相關音效尚未使用
+- `box.json` 偵測框尚未載入
+- RTS 的 PGA／震度音效閾值規則尚未實作
+- P5 的 ML 預估、重播、PiP、自動更新與 CLF 機率顯示尚未完成
 
 ## 授權
 
