@@ -168,8 +168,22 @@ fn signed_area(ring: &[u32], vertices: &[Vec2]) -> f32 {
     sum * 0.5
 }
 
-fn cross(a: Vec2, b: Vec2, c: Vec2) -> f32 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+/// 叉積 —— 正值代表 `a → b → c` 是逆時針轉向。
+///
+/// 用 `f64` 計算。這是整個演算法的幾何判定核心，而平面座標在 110 上下、
+/// 多邊形的邊長只有 1e-3 量級：`f32` 的叉積在這裡相對誤差極大，
+/// 會讓 `is_ear` 把凹角誤判成凸角、剪出重疊的三角形
+/// （連江縣一個 14 點的島用 `f32` 會多算 38% 的面積）。
+fn cross(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    let (abx, aby) = (
+        f64::from(b.x) - f64::from(a.x),
+        f64::from(b.y) - f64::from(a.y),
+    );
+    let (acx, acy) = (
+        f64::from(c.x) - f64::from(a.x),
+        f64::from(c.y) - f64::from(a.y),
+    );
+    abx * acy - aby * acx
 }
 
 /// 點是否在三角形內（含邊界）。
@@ -352,7 +366,7 @@ mod tests {
     use super::*;
 
     /// 三角形面積總和。
-    fn area(t: &Triangulation) -> f32 {
+    fn area(t: &Triangulation) -> f64 {
         t.triangles
             .iter()
             .map(|&[a, b, c]| {
