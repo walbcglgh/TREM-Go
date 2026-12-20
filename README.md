@@ -21,7 +21,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
 
-震度速報 XML、地震報告、重播、PiP、自動更新與 CLF 機率顯示仍在 P5 排程中。
+地震報告詳細內容、重播、PiP、自動更新與 CLF 機率顯示仍在 P5 排程中。
 
 ## 進度
 
@@ -60,8 +60,8 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 開機自動啟動（預設關閉）
 - 系統匣支援「顯示／隱藏」與「結束 TREM-Go」
 
-音效直接嵌入執行檔，沿用 TREM-Tauri 舊版 `trem_default` 的 `cwa.wav`、`update.wav`
-與 `cancel.wav`；`update.wav` 音量為 0.6，其餘為 1.0。
+音效直接嵌入執行檔，沿用 TREM-Tauri 舊版 `trem_default` 的 `cwa.wav`、`update.wav`、
+`report.wav` 與 `cancel.wav`；`update.wav` 音量為 0.6，其餘為 1.0。
 
 ## 資料授權與來源標示
 
