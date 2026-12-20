@@ -372,8 +372,11 @@ mod tests {
     /// 環裡可能會有「出去又折返」的退化線段（`a → b → a`）——
     /// 舊版地圖資料裡有 67 個環這樣。shoelace 會把往返的部分抵銷掉，
     /// 所以要先清掉再算，才是真的環面積。
+    ///
+    /// 注意：這個面積對**自相交**的環沒有意義（正負號會把重疊的兩個瓣
+    /// 互相抵銷），呼叫端要先確認 `self_intersects` 為假。
     fn ring_area(ring: &[Vec2]) -> f64 {
-        let cleaned = drop_spikes(ring);
+        let cleaned = clean_ring(ring);
         let n = cleaned.len();
         if n < 3 {
             return 0.0;
@@ -386,12 +389,23 @@ mod tests {
         sum.abs() * 0.5
     }
 
-    /// 去掉 `a → b → a` 這種往返的退化線段。
+    /// 清掉退化點：相鄰重複、首尾重複、往返線段 —— 與 `triangulate::push_ring`
+    /// 的清理邏輯一致。
     ///
-    /// 與 [`crate::triangulate::push_ring`] 的清理邏輯一致 —— `polygon.rings`
-    /// 存的是未清理的原始環，所以測試這邊要自己清。
-    fn drop_spikes(ring: &[Vec2]) -> Vec<Vec2> {
-        let mut out: Vec<Vec2> = ring.to_vec();
+    /// `polygon.rings` 存的是未清理的原始環，所以測試這邊要自己清。
+    /// 不去掉首尾重複點的話，最後一條邊會退化成 `a → a`，
+    /// 在 [`self_intersects`] 裡會被當成與其他邊相交。
+    fn clean_ring(ring: &[Vec2]) -> Vec<Vec2> {
+        let mut out: Vec<Vec2> = Vec::with_capacity(ring.len());
+        for point in ring {
+            if out.last() == Some(point) {
+                continue;
+            }
+            out.push(*point);
+        }
+        while out.len() > 1 && out.first() == out.last() {
+            out.pop();
+        }
         loop {
             let n = out.len();
             if n < 3 {
@@ -421,6 +435,73 @@ mod tests {
                 return out;
             }
         }
+    }
+
+    /// 三點的有號轉向（`f64`，理由同 `triangulate::cross`）。
+    fn orient(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+        (f64::from(b.x) - f64::from(a.x)) * (f64::from(c.y) - f64::from(a.y))
+            - (f64::from(b.y) - f64::from(a.y)) * (f64::from(c.x) - f64::from(a.x))
+    }
+
+    /// 點是否落在線段 `a → b` 的包圍盒裡（已知共線時用）。
+    fn on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+        (a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x) && (a.y.min(b.y)..=a.y.max(b.y)).contains(&p.y)
+    }
+
+    /// 兩條線段是否相交（含端點碰在另一條邊上的情況）。
+    fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+        let o1 = orient(a, b, c);
+        let o2 = orient(a, b, d);
+        let o3 = orient(c, d, a);
+        let o4 = orient(c, d, b);
+        if o1 != 0.0 && o2 != 0.0 && o3 != 0.0 && o4 != 0.0 {
+            // 兩端點分居直線兩側，且另一條也一樣 → 真的交叉。
+            return (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0);
+        }
+        // 有端點正好落在另一條的直線上：看它是否落在線段內。
+        (o1 == 0.0 && on_segment(a, b, c))
+            || (o2 == 0.0 && on_segment(a, b, d))
+            || (o3 == 0.0 && on_segment(c, d, a))
+            || (o4 == 0.0 && on_segment(c, d, b))
+    }
+
+    /// 環是否自相交 —— 任兩條不相鄰的邊有交點就算。
+    ///
+    /// 自相交的環用 shoelace 算面積沒有意義：重疊的兩個瓣正負相消，
+    /// 而三角化是每塊各自取絕對值。整份地圖資料只有莒光鄉一個 4 點的小島
+    /// 這樣（原始資料裡頂點 B 就落在 D→A 上，投影成 `f32` 後偏離 0.5 個
+    /// y-ulp 變成一個蝴蝶結）。呼叫端要跳過它，並把數量釘住。
+    fn self_intersects(ring: &[Vec2]) -> bool {
+        let n = ring.len();
+        if n < 4 {
+            return false;
+        }
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            // 先用包圍盒刷掉大部分不可能相交的邊對。
+            let (min_x, max_x) = (a.x.min(b.x), a.x.max(b.x));
+            let (min_y, max_y) = (a.y.min(b.y), a.y.max(b.y));
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    // 首尾兩條邊共用頂點，不算相交。
+                    continue;
+                }
+                let c = ring[j];
+                let d = ring[(j + 1) % n];
+                if c.x.max(d.x) < min_x
+                    || c.x.min(d.x) > max_x
+                    || c.y.max(d.y) < min_y
+                    || c.y.min(d.y) > max_y
+                {
+                    continue;
+                }
+                if segments_cross(a, b, c, d) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn mesh_area(polygon: &Polygon) -> f64 {
@@ -483,9 +564,20 @@ mod tests {
         // 所以改成：絕對誤差不得超過 `ulp × 周長`，再加一點橋接與去重的餘裕。
         let ulp = 8e-6_f64;
         let mut checked = 0;
+        let mut skipped = 0;
         for layer in [&map.counties, &map.towns] {
             for district in &layer.districts {
                 for polygon in &district.polygons {
+                    // 自相交的環沒有「面積」可言：shoelace 會把重疊的兩瓣
+                    // 正負相消，三角化卻各自取絕對值。跳過，但把數量釘住。
+                    if polygon
+                        .rings
+                        .iter()
+                        .any(|ring| self_intersects(&clean_ring(ring)))
+                    {
+                        skipped += 1;
+                        continue;
+                    }
                     let expected: f64 = polygon
                         .rings
                         .iter()
@@ -528,7 +620,30 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            skipped, 1,
+            "資料裡應該只有莒光鄉一個自相交的環（多了代表新資料有壞環，少了代表資料被修好了）"
+        );
         assert!(checked > 400, "應該檢查到四百多個多邊形");
+    }
+
+    #[test]
+    fn spots_a_self_intersecting_ring() {
+        let square = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        assert!(!self_intersects(&square), "正方形不該被當成自相交");
+        // 蝴蝶結：A → B 與 C → D 在中心交叉。
+        let bowtie = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        assert!(self_intersects(&bowtie), "蝴蝶結應該被認出自相交");
     }
 
     #[test]
