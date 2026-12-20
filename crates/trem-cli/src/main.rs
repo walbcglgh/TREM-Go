@@ -139,7 +139,13 @@ fn print_event(event: &Event) {
             for eew in list {
                 println!(
                     "[eew] {} 第 {} 報 {} M{:.1} 深度 {:.1}km status={} 位置={}",
-                    eew.id, eew.serial, eew.author, eew.eq.mag, eew.eq.depth, eew.status, eew.eq.loc
+                    eew.id,
+                    eew.serial,
+                    eew.author,
+                    eew.eq.mag,
+                    eew.eq.depth,
+                    eew.status,
+                    eew.eq.loc
                 );
             }
         }

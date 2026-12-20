@@ -69,7 +69,10 @@ pub enum Event {
     /// 不認識的事件。
     Unknown(String),
     /// 已知 topic 但 payload 讀不出來。
-    Bad { event: String, error: String },
+    Bad {
+        event: String,
+        error: String,
+    },
 }
 
 /// 把一個 frame 分派成事件。沒有內容的 frame 回傳 `None`。
@@ -271,7 +274,10 @@ mod tests {
 
     #[test]
     fn dispatches_server_events() {
-        let greeting = dispatch(plain("info", r#"{"location":"tpe-1","topics":["trem.rts.v1"]}"#));
+        let greeting = dispatch(plain(
+            "info",
+            r#"{"location":"tpe-1","topics":["trem.rts.v1"]}"#,
+        ));
         match greeting.unwrap() {
             Event::Info(g) => {
                 assert_eq!(g.location.as_deref(), Some("tpe-1"));
@@ -283,7 +289,10 @@ mod tests {
         let closed = dispatch(plain("close", "quota exceeded"));
         assert!(matches!(closed, Some(Event::Close(reason)) if reason == "quota exceeded"));
 
-        let stopped = dispatch(plain("unsubscribed", r#"{"topic":"eq.eew.v1","reason":"denied"}"#));
+        let stopped = dispatch(plain(
+            "unsubscribed",
+            r#"{"topic":"eq.eew.v1","reason":"denied"}"#,
+        ));
         match stopped.unwrap() {
             Event::Unsubscribed { topic, reason } => {
                 assert_eq!(topic.as_deref(), Some("eq.eew.v1"));
