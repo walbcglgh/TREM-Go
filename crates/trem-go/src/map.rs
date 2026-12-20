@@ -363,17 +363,22 @@ fn push_layer(
 mod tests {
     use super::*;
 
-    fn ring_area(ring: &[Vec2]) -> f32 {
+    /// 環的面積（shoelace）。
+    ///
+    /// 累加用 `f64` —— 座標在 110 上下，`f32` 只有 7 位有效數字，
+    /// 叉積 `a.x * b.y - b.x * a.y` 會互相抵銷到只剩垃圾：
+    /// 連江縣一個小島用 `f32` 算會得到 0.000244，實際是 0.0001905（差 28%）。
+    fn ring_area(ring: &[Vec2]) -> f64 {
         let n = ring.len();
-        let mut sum = 0.0f32;
+        let mut sum = 0.0f64;
         for (i, &a) in ring.iter().enumerate() {
             let b = ring[(i + 1) % n];
-            sum += a.x * b.y - b.x * a.y;
+            sum += f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
         }
         sum.abs() * 0.5
     }
 
-    fn mesh_area(polygon: &Polygon) -> f32 {
+    fn mesh_area(polygon: &Polygon) -> f64 {
         polygon
             .triangles
             .iter()
@@ -383,7 +388,16 @@ mod tests {
                     polygon.vertices[b as usize],
                     polygon.vertices[c as usize],
                 );
-                ((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x)).abs() * 0.5
+                // 先減再乘 —— 用相對座標，避免大數相乘的抵銷。
+                let (abx, aby) = (
+                    f64::from(pb.x) - f64::from(pa.x),
+                    f64::from(pb.y) - f64::from(pa.y),
+                );
+                let (acx, acy) = (
+                    f64::from(pc.x) - f64::from(pa.x),
+                    f64::from(pc.y) - f64::from(pa.y),
+                );
+                (abx * acy - aby * acx).abs() * 0.5
             })
             .sum()
     }
@@ -420,7 +434,7 @@ mod tests {
         for layer in [&map.counties, &map.towns] {
             for district in &layer.districts {
                 for polygon in &district.polygons {
-                    let expected: f32 = polygon
+                    let expected: f64 = polygon
                         .rings
                         .iter()
                         .enumerate()
@@ -434,7 +448,7 @@ mod tests {
                         .sum();
                     let actual = mesh_area(polygon);
                     assert!(
-                        (actual - expected).abs() <= expected * 0.01 + 1e-6,
+                        (actual - expected).abs() <= expected * 0.01 + 1e-9,
                         "{} 的面積不符：環 {} vs 三角 {}",
                         district.name,
                         expected,

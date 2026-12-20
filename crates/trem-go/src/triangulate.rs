@@ -98,6 +98,9 @@ fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
         vertices.push(*point);
     }
     // GeoJSON 的環首尾會重複同一個點，去掉。
+    //
+    // `out` 的索引是照著 `vertices` 的尾端依序推入的，所以兩邊一起 pop
+    // 才不會留下沒有任何三角形引用的孤兒頂點。
     while out.len() > 1 {
         let first = vertices[out[0] as usize];
         let last = vertices[out[out.len() - 1] as usize];
@@ -105,6 +108,7 @@ fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
             break;
         }
         out.pop();
+        vertices.pop();
     }
 }
 
