@@ -6,6 +6,9 @@
 //! 資料來源：ExpTech Studio TREM（exptech.dev）。非官方資訊，
 //! 以中央氣象署發布為準。
 
+pub mod client;
+pub mod endpoint;
 pub mod intensity;
 pub mod model;
 pub mod sse;
+pub mod station;
