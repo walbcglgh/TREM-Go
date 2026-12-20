@@ -243,7 +243,11 @@ impl TremGo {
                 self.map_rect.max.y,
             ),
         );
-        self.view.fit(Rect::from_min_max(min, max), visible, 32.0);
+        self.view.fit(
+            Rect::from_min_max(Pos2::new(min.x, min.y), Pos2::new(max.x, max.y)),
+            visible,
+            32.0,
+        );
     }
 
     /// 把饋送佇列清空。
