@@ -162,6 +162,7 @@ pub enum Signal {
 }
 
 /// 已結束的預警記住的 serial。
+#[derive(Debug)]
 struct Seen {
     serial: u32,
     at: u64,
