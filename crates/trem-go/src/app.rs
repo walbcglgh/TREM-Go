@@ -188,6 +188,7 @@ impl TremGo {
             Event::IntensityXml(_) | Event::Eew(_) => {}
             Event::Report(_) | Event::Info(_) | Event::Ping(_) | Event::Unknown(_) => {}
             Event::Unsubscribed { topic, reason } => {
+                let topic = topic.as_deref().unwrap_or("未知的 topic");
                 self.notice = Some(format!("訂閱 {topic} 被拒：{reason}"));
             }
             Event::Close(reason) => self.notice = Some(format!("伺服器關閉連線：{reason}")),
