@@ -8,8 +8,8 @@
 //!
 //! `EventID` 是 +08:00 的 `YYYYMMDDHHMMSS`，與 v3 JSON 的 epoch 秒是同一個瞬間。
 
-use quick_xml::events::Event as XmlEvent;
 use quick_xml::events::BytesStart;
+use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use std::collections::HashMap;
 
@@ -127,10 +127,7 @@ fn attr(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, Error> {
 }
 
 fn level_code(code: &str) -> Option<u8> {
-    LEVEL_CODES
-        .iter()
-        .position(|c| *c == code)
-        .map(|i| i as u8)
+    LEVEL_CODES.iter().position(|c| *c == code).map(|i| i as u8)
 }
 
 fn status_of(info_type: &str) -> &str {
@@ -233,8 +230,14 @@ mod tests {
 
     #[test]
     fn converts_known_timestamps() {
-        assert_eq!(event_id_to_millis("20260726203641"), Some(1_785_069_401_000));
-        assert_eq!(event_id_to_millis("20240403001126"), Some(1_712_074_286_000));
+        assert_eq!(
+            event_id_to_millis("20260726203641"),
+            Some(1_785_069_401_000)
+        );
+        assert_eq!(
+            event_id_to_millis("20240403001126"),
+            Some(1_712_074_286_000)
+        );
         // 1970-01-01 00:00:00 +08:00 在 epoch 之前，u64 表達不了。
         assert_eq!(event_id_to_millis("19700101000000"), None);
     }
@@ -248,6 +251,9 @@ mod tests {
 
     #[test]
     fn missing_fields_are_errors() {
-        assert!(matches!(parse("<trem></trem>"), Err(Error::Missing("EventID"))));
+        assert!(matches!(
+            parse("<trem></trem>"),
+            Err(Error::Missing("EventID"))
+        ));
     }
 }

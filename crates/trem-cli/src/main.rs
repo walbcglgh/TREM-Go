@@ -94,7 +94,10 @@ async fn stream(mode: &str, limit: usize) -> Result<(), Box<dyn Error>> {
                 delay,
                 host,
             } => {
-                println!("[live] {reason}；{:.1} 秒後重連 {host}", delay.as_secs_f64());
+                println!(
+                    "[live] {reason}；{:.1} 秒後重連 {host}",
+                    delay.as_secs_f64()
+                );
                 tokio::time::sleep(delay).await;
             }
         }
