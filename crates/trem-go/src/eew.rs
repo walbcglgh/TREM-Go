@@ -141,19 +141,17 @@ fn parse_area(area: &HashMap<String, Vec<u32>>) -> HashMap<u32, u8> {
 }
 
 /// 預警生命週期發出的訊號。
+///
+/// 音效對齊 Tauri 舊版：新預警播 `cwa.wav`、更新播 `update.wav`、
+/// 取消播 `cancel.wav`，所以更新只需要知道新的狀態。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // 音效與通知（P3-4）會讀取欄位
 pub enum Signal {
     /// 第一次看到這場預警。
     Release { id: String, status: Status },
-    /// 同一場的新報數。
-    Update { id: String, status: Status },
-    /// 狀態轉為警報。
-    Alert { id: String },
-    /// 狀態轉為取消。
-    Cancel { id: String },
-    /// 結束（過期、取消後超時）。
-    End { id: String },
+    /// 同一場的新報數（含轉為警報或取消）。
+    Update { status: Status },
+    /// 這場預警結束了（過期、取消後超時）。
+    End,
 }
 
 /// 已結束的預警記住的 serial。
@@ -222,25 +220,11 @@ impl EewBoard {
                         seen.serial = eew.serial;
                         seen.at = now;
                     }
-                    let before = self
-                        .active
-                        .iter()
-                        .find(|active| active.id == eew.id)
-                        .map(|active| active.status);
                     match self.active.iter_mut().find(|active| active.id == eew.id) {
                         Some(active) => active.update(eew, status, now, towns),
                         None => self.active.push(ActiveEew::new(eew, status, now, towns)),
                     }
-                    signals.push(Signal::Update {
-                        id: eew.id.clone(),
-                        status,
-                    });
-                    if status == Status::Cancel && before != Some(Status::Cancel) {
-                        signals.push(Signal::Cancel { id: eew.id.clone() });
-                    }
-                    if status == Status::Alert && before != Some(Status::Alert) {
-                        signals.push(Signal::Alert { id: eew.id.clone() });
-                    }
+                    signals.push(Signal::Update { status });
                 }
                 Some(_) => {}
             }
@@ -261,7 +245,7 @@ impl EewBoard {
                     .cancelled_at
                     .is_some_and(|at| now.saturating_sub(at) > CANCEL_EXPIRY_MS);
             if expired || cancelled {
-                ended.push(Signal::End { id: eew.id });
+                ended.push(Signal::End);
             } else {
                 keep.push(eew);
             }
@@ -312,11 +296,8 @@ mod tests {
         }
     }
 
-    fn update(id: &str, status: Status) -> Signal {
-        Signal::Update {
-            id: id.to_string(),
-            status,
-        }
+    fn update(status: Status) -> Signal {
+        Signal::Update { status }
     }
 
     #[test]
@@ -345,7 +326,7 @@ mod tests {
 
         // serial 2 → Update。
         let signals = board.apply(&[eew("a", 2, 0)], now + 2_000, &[]);
-        assert_eq!(signals, vec![update("a", Status::Warn)]);
+        assert_eq!(signals, vec![update(Status::Warn)]);
         assert_eq!(board.active()[0].serial, 2);
     }
 
@@ -356,41 +337,25 @@ mod tests {
 
         board.apply(&[eew("a", 1, 0)], now, &[]);
 
-        // 0 → 1：Update + Alert。
+        // 0 → 1：Update（狀態轉為警報）。
         let signals = board.apply(&[eew("a", 2, 1)], now + 1_000, &[]);
-        assert_eq!(
-            signals,
-            vec![
-                update("a", Status::Alert),
-                Signal::Alert {
-                    id: "a".to_string()
-                }
-            ]
-        );
+        assert_eq!(signals, vec![update(Status::Alert)]);
 
-        // 1 → 3：Update + Cancel。
+        // 1 → 3：Update（狀態轉為取消）。
         let signals = board.apply(&[eew("a", 3, 3)], now + 2_000, &[]);
-        assert_eq!(
-            signals,
-            vec![
-                update("a", Status::Cancel),
-                Signal::Cancel {
-                    id: "a".to_string()
-                }
-            ]
-        );
+        assert_eq!(signals, vec![update(Status::Cancel)]);
         assert_eq!(board.active()[0].status, Status::Cancel);
         assert_eq!(board.active()[0].cancelled_at, Some(now + 2_000));
     }
 
     #[test]
-    fn first_sighting_as_alert_does_not_emit_alert() {
+    fn first_sighting_as_alert_is_released_as_alert() {
         let mut board = EewBoard::default();
         let signals = board.apply(&[eew("a", 1, 1)], ORIGIN + 5_000, &[]);
         assert_eq!(
             signals,
             vec![release("a", Status::Alert)],
-            "第一次看到就是警報，只發 Release（音效端看 status 播警報音）"
+            "第一次看到就是警報，直接以警報狀態 Release"
         );
     }
 
@@ -406,12 +371,7 @@ mod tests {
 
         // 240 秒 + 1 毫秒 → End。
         let signals = board.expire(ORIGIN + EXPIRY_MS + 1);
-        assert_eq!(
-            signals,
-            vec![Signal::End {
-                id: "a".to_string()
-            }]
-        );
+        assert_eq!(signals, vec![Signal::End]);
         assert!(board.active().is_empty());
     }
 
@@ -425,12 +385,7 @@ mod tests {
         // 取消後 60 秒。
         assert!(board.expire(now + 1_000 + CANCEL_EXPIRY_MS).is_empty());
         let signals = board.expire(now + 1_000 + CANCEL_EXPIRY_MS + 1);
-        assert_eq!(
-            signals,
-            vec![Signal::End {
-                id: "a".to_string()
-            }]
-        );
+        assert_eq!(signals, vec![Signal::End]);
         assert!(board.active().is_empty());
     }
 
@@ -452,7 +407,7 @@ mod tests {
         assert!(board.active().is_empty());
 
         let signals = board.apply(&[eew("a", 2, 1)], ORIGIN + 100_000, &[]);
-        assert!(signals.contains(&update("a", Status::Alert)));
+        assert!(signals.contains(&update(Status::Alert)));
         assert_eq!(board.active().len(), 1);
         assert_eq!(board.active()[0].serial, 2);
     }

@@ -88,7 +88,6 @@ pub fn expected_intensity(
 }
 
 /// P/S 波走時（秒）—— 兩層速度模型（舊版 `speedModel`）。
-#[allow(dead_code)] // 所在地預估卡（P3-4）會用到
 pub fn speed_model(depth: f64, distance: f64) -> (f64, f64) {
     // 距離為零時兩層模型的幾何會除以零，夾一個極小值避免 NaN。
     let distance = distance.max(0.001);
@@ -132,7 +131,6 @@ fn travel_time(depth: f64, distance: f64, g0: f64, g: f64) -> f64 {
 ///
 /// 正值是還有幾秒抵達；`<= 0` 代表已經到了（舊版 `Math.floor` 之後
 /// `> 0 ? 秒數 : "抵達"`）。
-#[allow(dead_code)] // 所在地預估卡（P3-4）會用到
 pub fn local_countdown(distance: f64, depth: f64, origin_ms: u64, now_ms: u64) -> (i64, i64) {
     let (p, s) = speed_model(depth, distance);
     let elapsed = (now_ms as f64 - origin_ms as f64) / 1000.0;

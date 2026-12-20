@@ -1,0 +1,103 @@
+//! 音效播放 —— 對齊 TREM-Tauri 舊版的 `assets/audio/trem_default/*.wav`。
+//!
+//! 舊版用 `new Audio('./audio/trem_default/{type}.wav').play()`，多個音效可以
+//! 重疊播放；更新報音量 0.6，其餘 1.0。
+//!
+//! rodio 的輸出串流不是 `Send`，所以開一個專屬執行緒持有它，主執行緒只透過
+//! channel 送播放指令。沒有音訊裝置時靜靜地不播，不影響其他功能。
+
+use rodio::{Decoder, DeviceSinkBuilder, Source};
+use std::io::Cursor;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+
+const CWA_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/cwa.wav");
+const UPDATE_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/update.wav");
+const CANCEL_WAV: &[u8] = include_bytes!("../assets/audio/cancel.wav");
+
+/// 可以播放的音效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clip {
+    /// CWA 地震速報（新預警）。
+    Cwa,
+    /// 更新報。
+    Update,
+    /// 取消報。
+    Cancel,
+}
+
+impl Clip {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Cwa => CWA_WAV,
+            Self::Update => UPDATE_WAV,
+            Self::Cancel => CANCEL_WAV,
+        }
+    }
+
+    /// 舊版 `getAudio`：更新報音量 0.6，其餘 1.0。
+    pub fn volume(self) -> f32 {
+        match self {
+            Self::Update => 0.6,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 音效執行緒的把手。
+pub struct Audio {
+    tx: Sender<Clip>,
+}
+
+impl Audio {
+    /// 啟動音效執行緒。
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<Clip>();
+        let _ = thread::Builder::new()
+            .name("trem-audio".into())
+            .spawn(move || run(rx));
+        Self { tx }
+    }
+
+    /// 播放一個音效 —— 不阻塞，可與其他音效重疊。
+    pub fn play(&self, clip: Clip) {
+        let _ = self.tx.send(clip);
+    }
+}
+
+fn run(rx: mpsc::Receiver<Clip>) {
+    let Ok(sink) = DeviceSinkBuilder::open_default_sink() else {
+        // 沒有音訊輸出裝置 —— 把指令收完，不要讓傳送端卡住。
+        while rx.recv().is_ok() {}
+        return;
+    };
+    let mixer = sink.mixer().clone();
+    while let Ok(clip) = rx.recv() {
+        let Ok(decoder) = Decoder::try_from(Cursor::new(clip.bytes())) else {
+            continue;
+        };
+        mixer.add(decoder.amplify(clip.volume()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_clip_decodes() {
+        for clip in [Clip::Cwa, Clip::Update, Clip::Cancel] {
+            assert!(
+                Decoder::try_from(Cursor::new(clip.bytes())).is_ok(),
+                "{clip:?} 應該要能解碼"
+            );
+        }
+    }
+
+    #[test]
+    fn update_plays_quieter() {
+        assert_eq!(Clip::Update.volume(), 0.6);
+        assert_eq!(Clip::Cwa.volume(), 1.0);
+        assert_eq!(Clip::Cancel.volume(), 1.0);
+    }
+}

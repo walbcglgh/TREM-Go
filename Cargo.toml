@@ -40,4 +40,8 @@ eframe = { version = "0.38", default-features = false, features = [
 # eframe 只 re-export egui，程式碼裡直接寫 `use egui::…` 還是要自己宣告依賴。
 # 版本與 features 必須跟 eframe 對齊，否則會有兩份 egui 型別互不相容。
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+# 音效播放（cpal）。只開 playback 與 wav —— 其餘格式用不到。
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
+# 桌面通知（Linux zbus / macOS / Windows 各自的原生 API）。
+notify-rust = "4.19"
 clap = { version = "4", features = ["derive"] }

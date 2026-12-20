@@ -59,6 +59,8 @@ pub const MAG_BAR: Color32 = Color32::from_rgb(0xc8, 0x00, 0xc0);
 pub const DEPTH_BAR: Color32 = Color32::from_rgb(0xff, 0x1f, 0x00);
 /// 純黑 —— 注意報標題的黑字與取消遮罩的文字陰影。
 pub const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+/// 所在地預估卡右上角的編號徽章（舊版 `#ccc`）。
+pub const BADGE: Color32 = Color32::from_rgb(0xcc, 0xcc, 0xcc);
 
 /// 震度 10 級色票，索引即級數（0–9）。
 ///

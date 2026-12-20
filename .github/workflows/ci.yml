@@ -20,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # trem-go 的 eframe/winit 需要 X11、Wayland 與 xkbcommon 的開發檔。
+      # trem-go 的 eframe/winit 需要 X11、Wayland 與 xkbcommon 的開發檔；
+      # rodio（cpal）在 Linux 走 ALSA。
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
@@ -28,7 +29,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
-            libgl1-mesa-dev libegl1-mesa-dev
+            libgl1-mesa-dev libegl1-mesa-dev \
+            libasound2-dev
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

@@ -4,8 +4,10 @@
 //! 即時地震資料），左上角是「主頁」膠囊與圓形圖示按鈕，左下角是時間。
 //! 這裡用 egui 的 `CentralPanel` 畫地圖、`Area` 疊浮動層，重現同一個版面。
 
+use crate::audio::{Audio, Clip};
 use crate::clock;
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
+use crate::estimate::{epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
 use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
@@ -14,7 +16,7 @@ use crate::travel::TravelTable;
 use crate::wavefront;
 use egui::{
     pos2, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    ScrollArea, Sense, Stroke, Ui, UserAttentionType, Vec2, ViewportCommand, WindowLevel,
 };
 use std::collections::HashMap;
 use trem_core::client::{Event, Mode};
@@ -31,6 +33,12 @@ const STATION_RADIUS: f32 = 4.5;
 const STATION_HIT: f32 = 12.0;
 /// EEW 資訊卡標題內層的高度（震度方塊 72 + 間距 4 + 頁尾 16 + 上下留白 16）。
 const EEW_BODY_HEIGHT: f32 = 108.0;
+/// 所在地鄉鎮代碼（`region.json` 的 code）。設定檔在 P4 接上，先用臺北市中正區。
+const DEFAULT_LOCATION: u32 = 100;
+/// 第一報時把視窗叫到最前面（舊版 `focusWindowWhenEew` 的預設值）。
+const FOCUS_ON_EEW: bool = true;
+/// 預警時把視窗置頂（舊版 `alwaysOnTopWhenEew` 的預設值是 false）。
+const ALWAYS_ON_TOP_ON_EEW: bool = false;
 
 /// 連線狀態。
 #[derive(Debug, Clone, PartialEq)]
@@ -81,11 +89,24 @@ struct Observed {
     level: u8,
 }
 
+/// 所在地預估卡的資料。
+struct LocalEstimate {
+    /// 所在地的預估震度級數。
+    level: u8,
+    /// P 波倒數（秒，`<= 0` 代表已抵達）。
+    p_left: i64,
+    /// S 波倒數（秒，`<= 0` 代表已抵達）。
+    s_left: i64,
+}
+
 /// 主應用程式。
 pub struct TremGo {
+    ctx: egui::Context,
     map: Map,
     view: MapView,
     feed: Feed,
+    /// 音效執行緒的把手。
+    audio: Audio,
     /// 鄉鎮代碼 →（縣市, 鄉鎮）。
     names: HashMap<u32, (String, String)>,
     /// 攤平的鄉鎮清單 —— 地震學計算用。
@@ -94,6 +115,8 @@ pub struct TremGo {
     travel: TravelTable,
     /// 生效中的強震即時警報。
     board: EewBoard,
+    /// 所在地的鄉鎮代碼（`None` 就不顯示所在地預估卡）。
+    location: Option<u32>,
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
@@ -128,13 +151,16 @@ impl TremGo {
         let feed = Feed::spawn(move || wake.request_repaint());
 
         Ok(Self {
+            ctx: ctx.clone(),
             map,
             view: MapView::taiwan(),
             feed,
+            audio: Audio::spawn(),
             names,
             towns,
             travel,
             board: EewBoard::default(),
+            location: Some(DEFAULT_LOCATION),
             stations: Vec::new(),
             reading: HashMap::new(),
             reports: Vec::new(),
@@ -226,13 +252,67 @@ impl TremGo {
         }
     }
 
-    /// 處理預警生命週期的訊號 —— 音效、通知與視窗行為在 P3-4 接上。
+    /// 處理預警生命週期的訊號 —— 音效、桌面通知與視窗行為對齊 Tauri 舊版。
     fn handle_signals(&mut self, signals: Vec<Signal>) {
         if signals.is_empty() {
             return;
         }
+        for signal in signals {
+            match signal {
+                Signal::Release { id, status } => {
+                    // 舊版：新預警 Critical、更新 Informational、結束 Reset。
+                    self.ctx
+                        .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                            UserAttentionType::Critical,
+                        ));
+                    self.audio.play(Clip::Cwa);
+
+                    // 舊版：第一報且目前沒有其他預警 → 把視窗叫到前面。
+                    let first = self.board.active().len() == 1
+                        && self
+                            .board
+                            .active()
+                            .first()
+                            .is_some_and(|eew| eew.id == id && eew.serial == 1);
+                    if first && FOCUS_ON_EEW {
+                        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    if ALWAYS_ON_TOP_ON_EEW {
+                        self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                            WindowLevel::AlwaysOnTop,
+                        ));
+                    }
+                    if let Some(eew) = self.board.active().iter().find(|eew| eew.id == id) {
+                        notify_eew(eew, status);
+                    }
+                }
+                Signal::Update { status } => {
+                    self.ctx
+                        .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                            UserAttentionType::Informational,
+                        ));
+                    if status == Status::Cancel {
+                        self.audio.play(Clip::Cancel);
+                    } else {
+                        self.audio.play(Clip::Update);
+                    }
+                }
+                Signal::End => {
+                    if self.board.active().is_empty() {
+                        self.ctx
+                            .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                                UserAttentionType::Reset,
+                            ));
+                        if ALWAYS_ON_TOP_ON_EEW {
+                            self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                                WindowLevel::Normal,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         self.revision += 1;
-        let _ = signals;
     }
 
     /// 測站的震度級數（沒有讀數回傳 `None`）。
@@ -440,6 +520,20 @@ impl TremGo {
     }
 
     // ---- 右側面板 ----------------------------------------------------------
+
+    /// 所在地的預估震度與 P/S 波倒數（舊版 `calculateLocalExpectedWaveTime`）。
+    fn local_estimate(&self, eew: &ActiveEew, now: u64) -> Option<LocalEstimate> {
+        let code = self.location?;
+        let town = self.towns.iter().find(|town| town.code == code)?;
+        let level = eew.expected.by_code.get(&code).copied().unwrap_or(0);
+        let (_, distance) = epicenter_distance(eew.lat, eew.lon, town.lat, town.lon, eew.depth);
+        let (p_left, s_left) = local_countdown(distance, eew.depth, eew.origin_ms, now);
+        Some(LocalEstimate {
+            level,
+            p_left,
+            s_left,
+        })
+    }
 
     /// 把各測站的即時震度聚合到鄉鎮，取每個鄉鎮的最高級數，由高到低排序。
     fn observed_intensity(&self) -> Vec<Observed> {
@@ -703,10 +797,18 @@ impl TremGo {
             .anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE, EDGE))
             .show(ctx, |ui| {
                 ui.set_width(SIDE_WIDTH);
+                let now = clock::now_millis();
                 ui.vertical(|ui| {
                     status_pill(ui, &self.connection);
                     ui.add_space(10.0);
                     self.eew_card(ui);
+                    // 舊版把所在地預估卡放在資訊卡下面，一場預警一張。
+                    for (index, eew) in self.board.active().iter().enumerate() {
+                        if let Some(estimate) = self.local_estimate(eew, now) {
+                            ui.add_space(4.0);
+                            wave_timer_card(ui, &estimate, index + 1);
+                        }
+                    }
                     // 有預警時先讓位給資訊卡，跟舊版一樣。
                     if self.board.active().is_empty() {
                         ui.add_space(10.0);
@@ -947,6 +1049,119 @@ impl eframe::App for TremGo {
 }
 
 // ---- 小元件 --------------------------------------------------------------
+
+/// 新預警的桌面通知。
+fn notify_eew(eew: &ActiveEew, status: Status) {
+    let kind = match status {
+        Status::Warn => "注意",
+        Status::Alert => "警報",
+        Status::Cancel => "取消",
+    };
+    let location = if eew.loc.is_empty() {
+        "未知區域"
+    } else {
+        eew.loc.as_str()
+    };
+    let max = if eew.max == 0 {
+        "?".to_string()
+    } else {
+        theme::intensity_label(eew.max.min(9)).to_string()
+    };
+    let _ = notify_rust::Notification::new()
+        .appname("TREM-Go")
+        .summary(&format!("地震速報（{kind}）"))
+        .body(&format!("{location}　M{:.1}　最大震度{max}", eew.mag))
+        .show();
+}
+
+/// 所在地預估卡 —— 舊版 `WaveTimer.vue`。
+fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, index: usize) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, theme::RADIUS_BOX, theme::SURFACE);
+
+    // 直排的「所在地預估」（舊版 writing-mode: vertical-rl）。
+    let title = "所在地預估";
+    let step = 11.5;
+    let first_y = rect.center().y - step * (title.chars().count() as f32 - 1.0) / 2.0;
+    for (offset, ch) in title.chars().enumerate() {
+        painter.text(
+            pos2(rect.min.x + 17.5, first_y + step * offset as f32),
+            Align2::CENTER_CENTER,
+            ch.to_string(),
+            theme::body(11.0),
+            theme::fade(theme::TEXT, 0.6),
+        );
+    }
+
+    // 右邊的容器：震度方塊 + P/S 波倒數。
+    let container = Rect::from_min_max(
+        pos2(rect.min.x + 31.0, rect.min.y + 8.0),
+        pos2(rect.max.x - 8.0, rect.max.y - 8.0),
+    );
+    painter.rect_filled(container, theme::RADIUS_ITEM, theme::SURFACE_VARIANT);
+
+    let level = estimate.level.min(9);
+    let intensity_box = Rect::from_min_size(container.min, Vec2::splat(44.0));
+    painter.rect_filled(
+        intensity_box,
+        theme::RADIUS_ITEM,
+        theme::INTENSITY[level as usize],
+    );
+    painter.text(
+        intensity_box.center(),
+        Align2::CENTER_CENTER,
+        theme::intensity_label(level),
+        theme::bold(30.0),
+        theme::intensity_text_color(level),
+    );
+
+    let timers = Rect::from_min_max(
+        pos2(intensity_box.max.x + 8.0, container.min.y),
+        container.max,
+    );
+    let column = timers.width() / 2.0;
+    for (offset, (name, left)) in [("P波", estimate.p_left), ("S波", estimate.s_left)]
+        .into_iter()
+        .enumerate()
+    {
+        let x = timers.min.x + column * offset as f32;
+        painter.text(
+            pos2(x + 4.0, container.min.y + 9.5),
+            Align2::LEFT_CENTER,
+            name,
+            theme::body(12.0),
+            theme::fade(theme::TEXT, 0.6),
+        );
+        let value = if left > 0 {
+            left.to_string()
+        } else {
+            "抵達".to_string()
+        };
+        painter.text(
+            pos2(x + column / 2.0, container.min.y + 30.0),
+            Align2::CENTER_CENTER,
+            value,
+            theme::bold(22.0),
+            theme::TEXT,
+        );
+    }
+
+    // 右上角的編號徽章（舊版 translate: 25% -25%）。
+    let badge = Rect::from_min_size(
+        pos2(container.max.x - 15.0, container.min.y - 5.0),
+        Vec2::splat(20.0),
+    );
+    painter.rect_filled(badge, CornerRadius::same(10), theme::BADGE);
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        index.to_string(),
+        theme::bold(12.0),
+        theme::BLACK,
+    );
+}
 
 /// 規模與深度 —— 左邊紫色色條、右邊紅色色條，背景壓著淡淡的「規模」「深度」。
 fn paint_parameters(painter: &egui::Painter, row: Rect, mag: f64, depth: f64) {
