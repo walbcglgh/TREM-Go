@@ -5,7 +5,7 @@
 //! 這裡用 egui 的 `CentralPanel` 畫地圖、`Area` 疊浮動層，重現同一個版面。
 
 use crate::clock;
-use crate::eew::{EewBoard, Signal, Status};
+use crate::eew::{ActiveEew, EewBoard, Signal, Status};
 use crate::feed::{Feed, FeedMessage};
 use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
@@ -13,8 +13,8 @@ use crate::theme;
 use crate::travel::TravelTable;
 use crate::wavefront;
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, ScrollArea,
-    Sense, Stroke, Ui, Vec2,
+    pos2, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use std::collections::HashMap;
 use trem_core::client::{Event, Mode};
@@ -29,6 +29,8 @@ const EDGE: f32 = 14.0;
 const STATION_RADIUS: f32 = 4.5;
 /// 測站可點擊的範圍（半徑）。
 const STATION_HIT: f32 = 12.0;
+/// EEW 資訊卡標題內層的高度（震度方塊 72 + 間距 4 + 頁尾 16 + 上下留白 16）。
+const EEW_BODY_HEIGHT: f32 = 108.0;
 
 /// 連線狀態。
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +72,13 @@ struct Station {
     working: bool,
     /// 鄉鎮代碼對應的（縣市, 鄉鎮）。
     place: Option<(String, String)>,
+}
+
+/// 最大觀測震度清單的一列 —— 一個鄉鎮的最高級數。
+struct Observed {
+    county: String,
+    town: String,
+    level: u8,
 }
 
 /// 主應用程式。
@@ -307,7 +316,7 @@ impl TremGo {
     fn paint_waves(&self, painter: &egui::Painter, rect: Rect) {
         let now = clock::now_millis();
         // 舊版的叉叉每 500 毫秒閃一次。
-        let blink = (now / 500) % 2 == 0;
+        let blink = (now / 500).is_multiple_of(2);
         for eew in self.board.active() {
             let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
             wavefront::paint_rings(painter, eew, &wave, self.view, rect);
@@ -430,6 +439,264 @@ impl TremGo {
         }
     }
 
+    // ---- 右側面板 ----------------------------------------------------------
+
+    /// 把各測站的即時震度聚合到鄉鎮，取每個鄉鎮的最高級數，由高到低排序。
+    fn observed_intensity(&self) -> Vec<Observed> {
+        let mut best: HashMap<(String, String), u8> = HashMap::new();
+        for station in &self.stations {
+            let Some((county, town)) = &station.place else {
+                continue;
+            };
+            let Some(raw) = self.reading.get(&station.id) else {
+                continue;
+            };
+            let level = level_from_float(raw.i);
+            if level == 0 {
+                continue;
+            }
+            let entry = best.entry((county.clone(), town.clone())).or_insert(0);
+            if level > *entry {
+                *entry = level;
+            }
+        }
+        let mut list: Vec<Observed> = best
+            .into_iter()
+            .map(|((county, town), level)| Observed {
+                county,
+                town,
+                level,
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.level
+                .cmp(&a.level)
+                .then_with(|| a.county.cmp(&b.county))
+                .then_with(|| a.town.cmp(&b.town))
+        });
+        list
+    }
+
+    /// EEW 資訊卡 —— 版面對齊舊版 `HomeView.vue` 的 `.home-info-box`。
+    fn eew_card(&self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .corner_radius(theme::RADIUS_BOX)
+            .inner_margin(egui::Margin::ZERO)
+            .show(ui, |ui| {
+                ui.set_width(SIDE_WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.eew_header(ui);
+                let observed = self.observed_intensity();
+                if !observed.is_empty() {
+                    self.observed_section(ui, &observed);
+                }
+            });
+    }
+
+    /// 資訊卡標題 —— 依狀態上色，下面接預警內容或「目前無發布地震預警」。
+    fn eew_header(&self, ui: &mut Ui) {
+        let now = clock::now_millis();
+        let active = self.board.active();
+        let current = self.board.current(now);
+        let width = ui.available_width();
+        let pad = 8.0;
+        let title_height = 18.0;
+        let height = if current.is_some() {
+            pad + title_height + pad + EEW_BODY_HEIGHT + pad
+        } else {
+            pad + title_height + pad
+        };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter().with_clip_rect(rect);
+
+        let (fill, foreground) = match current {
+            Some(eew) => match eew.status {
+                Status::Warn => (theme::EEW_WARN, theme::BLACK),
+                Status::Alert => (theme::EEW_ALERT, theme::TEXT),
+                Status::Cancel => (theme::EEW_CANCEL, theme::TEXT),
+            },
+            None => (theme::SURFACE, theme::TEXT),
+        };
+        painter.rect_filled(rect, theme::RADIUS_BOX, fill);
+
+        let title_y = rect.min.y + pad + title_height / 2.0;
+        let title_left = rect.min.x + pad + 8.0;
+        let title_right = rect.max.x - pad - 8.0;
+        let Some(eew) = current else {
+            painter.text(
+                pos2(title_left, title_y),
+                Align2::LEFT_CENTER,
+                "目前無發布地震預警",
+                theme::bold(14.0),
+                foreground,
+            );
+            return;
+        };
+
+        let status_text = match eew.status {
+            Status::Warn => "(注意)",
+            Status::Alert => "(警報)",
+            Status::Cancel => "(取消)",
+        };
+        let mut title = String::from("地震速報");
+        if active.len() > 1 {
+            let index = active
+                .iter()
+                .position(|item| item.id == eew.id)
+                .unwrap_or(0);
+            title.push_str(&format!("{}/{}", index + 1, active.len()));
+        }
+        title.push_str(&format!("｜CWA {status_text}"));
+        painter.text(
+            pos2(title_left, title_y),
+            Align2::LEFT_CENTER,
+            title,
+            theme::bold(14.0),
+            foreground,
+        );
+        let subtitle = if eew.is_final {
+            format!("#{} (最終)", eew.serial)
+        } else {
+            format!("第{}報", eew.serial)
+        };
+        painter.text(
+            pos2(title_right, title_y),
+            Align2::RIGHT_CENTER,
+            subtitle,
+            theme::bold(14.0),
+            foreground,
+        );
+
+        let body = Rect::from_min_size(
+            pos2(rect.min.x + pad, rect.min.y + pad + title_height + pad),
+            Vec2::new(width - pad * 2.0, EEW_BODY_HEIGHT),
+        );
+        self.eew_body(&painter, body, eew);
+    }
+
+    /// 資訊卡標題內層 —— 震度方塊、地點、規模與深度、頁尾；取消時蓋上半透明遮罩。
+    fn eew_body(&self, painter: &egui::Painter, body: Rect, eew: &ActiveEew) {
+        painter.rect_filled(body, theme::RADIUS_INNER, theme::SURFACE_VARIANT);
+
+        let inner = body.shrink(8.0);
+        let box_rect = Rect::from_min_size(inner.min, Vec2::splat(72.0));
+        let level = if eew.max == 0 {
+            None
+        } else {
+            Some(eew.max.min(9))
+        };
+        let fill = theme::INTENSITY[level.unwrap_or(0) as usize];
+        painter.rect_filled(box_rect, theme::RADIUS_INTENSITY_BOX, fill);
+        let label = level.map(theme::intensity_label).unwrap_or("?");
+        let color = level
+            .map(theme::intensity_text_color)
+            .unwrap_or(theme::TEXT);
+        painter.text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::bold(50.0),
+            color,
+        );
+
+        let detail = Rect::from_min_max(
+            pos2(box_rect.max.x + 8.0, inner.min.y),
+            pos2(inner.max.x, inner.min.y + 72.0),
+        );
+        painter.rect_filled(detail, theme::RADIUS_ITEM, theme::DETAIL);
+        let detail_painter = painter.with_clip_rect(detail);
+        let content = detail.shrink(8.0);
+        let location = if eew.loc.is_empty() {
+            "未知區域"
+        } else {
+            eew.loc.as_str()
+        };
+        detail_painter.text(
+            content.min,
+            Align2::LEFT_TOP,
+            location,
+            theme::bold(20.0),
+            theme::TEXT,
+        );
+        let row = Rect::from_min_max(pos2(content.min.x, content.max.y - 28.0), content.max);
+        paint_parameters(&detail_painter, row, eew.mag, eew.depth);
+
+        // 頁尾：預估最大震度與發震時間。
+        let footer = Rect::from_min_size(
+            pos2(body.min.x + 12.0, inner.min.y + 72.0 + 4.0),
+            Vec2::new(body.width() - 24.0, 16.0),
+        );
+        let cy = footer.center().y;
+        painter.text(
+            pos2(footer.min.x, cy),
+            Align2::LEFT_CENTER,
+            "預估最大震度",
+            theme::body(11.0),
+            theme::fade(theme::TEXT, 0.75),
+        );
+        let time_label = "發震";
+        let label_width = painter
+            .layout_no_wrap(time_label.to_string(), theme::body(12.0), theme::TEXT)
+            .size()
+            .x;
+        painter.text(
+            pos2(footer.max.x, cy),
+            Align2::RIGHT_CENTER,
+            time_label,
+            theme::body(12.0),
+            theme::fade(theme::TEXT, 0.75),
+        );
+        painter.text(
+            pos2(footer.max.x - label_width - 4.0, cy),
+            Align2::RIGHT_CENTER,
+            clock::format_millis(eew.origin_ms),
+            theme::body(15.0),
+            theme::TEXT,
+        );
+
+        if eew.status == Status::Cancel {
+            paint_cancel_overlay(painter, body);
+        }
+    }
+
+    /// 「最大觀測震度」區塊 —— 舊版 `.intensity`。
+    fn observed_section(&self, ui: &mut Ui, observed: &[Observed]) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(SIDE_WIDTH - 16.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("最大觀測震度")
+                        .font(theme::body(14.0))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(theme::SURFACE_VARIANT)
+                    .corner_radius(theme::RADIUS_INNER)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(SIDE_WIDTH - 32.0);
+                        let content_height = observed.len() as f32 * 28.0 - 4.0;
+                        let max_height = (ui.ctx().content_rect().height() - 400.0)
+                            .clamp(112.0, 480.0)
+                            .min(content_height);
+                        egui::ScrollArea::vertical()
+                            .id_salt("observed-intensity")
+                            .max_height(max_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for item in observed {
+                                    observed_row(ui, item);
+                                }
+                            });
+                    });
+            });
+    }
+
     /// 右側浮動面板。
     fn side_panel(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("side"))
@@ -439,7 +706,12 @@ impl TremGo {
                 ui.vertical(|ui| {
                     status_pill(ui, &self.connection);
                     ui.add_space(10.0);
-                    self.reports_card(ui);
+                    self.eew_card(ui);
+                    // 有預警時先讓位給資訊卡，跟舊版一樣。
+                    if self.board.active().is_empty() {
+                        ui.add_space(10.0);
+                        self.reports_card(ui);
+                    }
                     ui.add_space(10.0);
                     self.station_card(ui);
                 });
@@ -675,6 +947,160 @@ impl eframe::App for TremGo {
 }
 
 // ---- 小元件 --------------------------------------------------------------
+
+/// 規模與深度 —— 左邊紫色色條、右邊紅色色條，背景壓著淡淡的「規模」「深度」。
+fn paint_parameters(painter: &egui::Painter, row: Rect, mag: f64, depth: f64) {
+    let number_font = theme::bold(20.0);
+    let unit_font = theme::body(12.0);
+    let unit_color = theme::fade(theme::TEXT, 0.75);
+    let number_text = depth.to_string();
+    let number_width = painter
+        .layout_no_wrap(number_text.clone(), number_font.clone(), theme::TEXT)
+        .size()
+        .x;
+    let unit_width = painter
+        .layout_no_wrap("㎞".to_string(), unit_font.clone(), unit_color)
+        .size()
+        .x;
+    let depth_width = number_width + 4.0 + unit_width;
+    let depth_left = row.max.x - 8.0 - depth_width;
+
+    // 深度：色條在右。
+    let depth_bar = Rect::from_min_size(
+        pos2(row.max.x - 4.0, row.min.y),
+        Vec2::new(4.0, row.height()),
+    );
+    painter.rect_filled(depth_bar, CornerRadius::same(2), theme::DEPTH_BAR);
+    let cy = row.center().y + 3.0;
+    painter.text(
+        pos2(depth_left, cy),
+        Align2::LEFT_CENTER,
+        number_text,
+        number_font,
+        theme::TEXT,
+    );
+    painter.text(
+        pos2(depth_left + number_width + 4.0, cy),
+        Align2::LEFT_CENTER,
+        "㎞",
+        unit_font,
+        unit_color,
+    );
+
+    // 規模：色條在左，背景字「規模」。
+    let mag_rect = Rect::from_min_max(row.min, pos2(depth_left - 8.0, row.max.y));
+    let mag_bar = Rect::from_min_size(mag_rect.min, Vec2::new(4.0, mag_rect.height()));
+    painter.rect_filled(mag_bar, CornerRadius::same(2), theme::MAG_BAR);
+    painter.text(
+        pos2(mag_rect.min.x + 6.0, row.center().y),
+        Align2::LEFT_CENTER,
+        "規模",
+        theme::bold(28.0),
+        theme::fade(theme::TEXT, 0.15),
+    );
+    let m_font = theme::body(16.0);
+    let m_width = painter
+        .layout_no_wrap("M".to_string(), m_font.clone(), theme::TEXT)
+        .size()
+        .x;
+    painter.text(
+        pos2(mag_rect.min.x + 8.0, row.center().y + 2.0),
+        Align2::LEFT_CENTER,
+        "M",
+        m_font,
+        theme::fade(theme::TEXT, 0.75),
+    );
+    painter.text(
+        pos2(mag_rect.min.x + 8.0 + m_width + 4.0, row.center().y + 1.0),
+        Align2::LEFT_CENTER,
+        format!("{mag:.1}"),
+        theme::bold(24.0),
+        theme::TEXT,
+    );
+}
+
+/// 取消遮罩 —— 半透明黑底、「取 消」大字與說明，文字帶四向黑色陰影。
+fn paint_cancel_overlay(painter: &egui::Painter, body: Rect) {
+    painter.rect_filled(
+        body,
+        theme::RADIUS_INNER,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 102),
+    );
+    let overlay = painter.with_clip_rect(body);
+    let center = body.center();
+    let span = body.width() * 0.3;
+    shadowed_text(
+        &overlay,
+        pos2(center.x - span / 2.0, center.y - 11.0),
+        Align2::LEFT_CENTER,
+        "取",
+        theme::bold(36.0),
+    );
+    shadowed_text(
+        &overlay,
+        pos2(center.x + span / 2.0, center.y - 11.0),
+        Align2::RIGHT_CENTER,
+        "消",
+        theme::bold(36.0),
+    );
+    shadowed_text(
+        &overlay,
+        pos2(center.x, center.y + 22.0),
+        Align2::CENTER_CENTER,
+        "此地震速報已取消",
+        theme::body(14.0),
+    );
+}
+
+/// 四向黑色陰影的白字（舊版 `text-shadow: 2px 2px black, ...`）。
+fn shadowed_text(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, font: FontId) {
+    for offset in [
+        Vec2::new(2.0, 2.0),
+        Vec2::new(-2.0, -2.0),
+        Vec2::new(-2.0, 2.0),
+        Vec2::new(2.0, -2.0),
+    ] {
+        painter.text(pos + offset, align, text, font.clone(), theme::BLACK);
+    }
+    painter.text(pos, align, text, font, theme::TEXT);
+}
+
+/// 最大觀測震度的一列 —— 震度膠囊、縣市、鄉鎮。
+fn observed_row(ui: &mut Ui, item: &Observed) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(12), theme::BACKGROUND_VARIANT);
+    let level = item.level.min(9);
+    let capsule = Rect::from_min_size(rect.min, Vec2::new(44.0, 24.0));
+    painter.rect_filled(
+        capsule,
+        CornerRadius::same(12),
+        theme::INTENSITY[level as usize],
+    );
+    painter.text(
+        capsule.center(),
+        Align2::CENTER_CENTER,
+        theme::intensity_label(level),
+        theme::bold(19.0),
+        theme::intensity_text_color(level),
+    );
+    let y = rect.center().y;
+    let county = painter.text(
+        pos2(capsule.max.x + 8.0, y),
+        Align2::LEFT_CENTER,
+        item.county.as_str(),
+        theme::bold(13.0),
+        theme::TEXT,
+    );
+    painter.text(
+        pos2(county.max.x + 8.0, y),
+        Align2::LEFT_CENTER,
+        item.town.as_str(),
+        theme::body(13.0),
+        theme::TEXT,
+    );
+}
 
 /// 卡片外框。
 fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {

@@ -67,8 +67,6 @@ pub fn intensity_float(surface_km: f64, distance_km: f64, mag: f64, depth: f64, 
 pub struct ExpectedIntensity {
     /// 鄉鎮代碼 → 震度級數。
     pub by_code: HashMap<u32, u8>,
-    /// 全臺最高的預估級數。
-    pub max: u8,
 }
 
 /// 對每個鄉鎮算預估震度（舊版 `calculateExpectedIntensity`）。
@@ -80,17 +78,13 @@ pub fn expected_intensity(
     towns: &[RegionTown],
 ) -> ExpectedIntensity {
     let mut by_code = HashMap::with_capacity(towns.len());
-    let mut max = 0u8;
     for town in towns {
         let (surface, distance) = epicenter_distance(lat, lon, town.lat, town.lon, depth);
         let level =
             level_from_float(intensity_float(surface, distance, mag, depth, town.site) as f32);
-        if level > max {
-            max = level;
-        }
         by_code.insert(town.code, level);
     }
-    ExpectedIntensity { by_code, max }
+    ExpectedIntensity { by_code }
 }
 
 /// P/S 波走時（秒）—— 兩層速度模型（舊版 `speedModel`）。
@@ -243,7 +237,11 @@ mod tests {
         let expected = expected_intensity(23.9, 121.6, 5.2, 10.0, &towns);
         // 新竹市北區與香山區共用代碼 300，所以只有 367 個代碼。
         assert_eq!(expected.by_code.len(), 367);
-        assert_eq!(expected.max, 4, "M5.2 深度 10 的花蓮地震最大預估 4 級");
+        assert_eq!(
+            expected.by_code.values().copied().max(),
+            Some(4),
+            "M5.2 深度 10 的花蓮地震最大預估 4 級"
+        );
         assert_eq!(expected.by_code.get(&100), Some(&2), "臺北市中正區 2 級");
         assert_eq!(expected.by_code.get(&970), Some(&4), "花蓮縣花蓮市 4 級");
         assert_eq!(expected.by_code.get(&979), Some(&3), "花蓮縣萬榮鄉 3 級");

@@ -47,7 +47,6 @@ impl Status {
 
 /// 一場生效中的預警。
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // 資訊卡（P3-3）會用到所有欄位
 pub struct ActiveEew {
     pub id: String,
     pub serial: u32,
@@ -67,8 +66,6 @@ pub struct ActiveEew {
     pub loc: String,
     /// 發震時間（毫秒）。
     pub origin_ms: u64,
-    /// 發布時間（毫秒）。
-    pub published_ms: u64,
     /// 收到取消的時間（毫秒）。
     pub cancelled_at: Option<u64>,
     /// 本地算的各鄉鎮預估震度。
@@ -91,7 +88,6 @@ impl ActiveEew {
             max: eew.eq.max,
             loc: eew.eq.loc.clone(),
             origin_ms: eew.eq.time,
-            published_ms: eew.time.unwrap_or(eew.eq.time),
             cancelled_at: (status == Status::Cancel).then_some(now),
             expected: expected_intensity(eew.eq.lat, eew.eq.lon, eew.eq.mag, eew.eq.depth, towns),
             area: parse_area(&eew.eq.area),
@@ -109,7 +105,6 @@ impl ActiveEew {
         self.max = eew.eq.max;
         self.loc = eew.eq.loc.clone();
         self.origin_ms = eew.eq.time;
-        self.published_ms = eew.time.unwrap_or(eew.eq.time);
         if status == Status::Cancel {
             self.cancelled_at = Some(now);
         }
@@ -482,7 +477,7 @@ mod tests {
         board.apply(&[eew("a", 1, 0)], ORIGIN + 5_000, &towns);
         let active = &board.active()[0];
         assert_eq!(active.expected.by_code.len(), 367);
-        assert_eq!(active.expected.max, 4);
+        assert_eq!(active.expected.by_code.values().copied().max(), Some(4));
         // CWA 公布的區域覆蓋本地預估：970（花蓮市）是 4 級。
         assert_eq!(active.level_of(970), 4);
         // 沒公布的地方用本地預估：100（中正區）是 2 級。

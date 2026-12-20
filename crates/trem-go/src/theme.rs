@@ -45,6 +45,21 @@ pub const WAVE_S_WARN: Color32 = Color32::from_rgb(0xff, 0xa5, 0x00);
 /// S 波波前圓 —— 警報，也是震央叉叉的顏色（舊版 `#f22`）。
 pub const WAVE_S_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
 
+/// EEW 資訊卡的標題底色：注意報（舊版 `#fb0`，黑字）。
+pub const EEW_WARN: Color32 = Color32::from_rgb(0xff, 0xbb, 0x00);
+/// EEW 資訊卡的標題底色：警報（舊版 `#f22`）。
+pub const EEW_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
+/// EEW 資訊卡的標題底色：取消（舊版 `#505050`）。
+pub const EEW_CANCEL: Color32 = Color32::from_rgb(0x50, 0x50, 0x50);
+/// EEW 卡片內層的深色區塊（舊版 `#222`）。
+pub const DETAIL: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+/// 規模色條（舊版 `#c800c0`）。
+pub const MAG_BAR: Color32 = Color32::from_rgb(0xc8, 0x00, 0xc0);
+/// 深度色條（舊版 `#ff1f00`）。
+pub const DEPTH_BAR: Color32 = Color32::from_rgb(0xff, 0x1f, 0x00);
+/// 純黑 —— 注意報標題的黑字與取消遮罩的文字陰影。
+pub const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
 /// 震度 10 級色票，索引即級數（0–9）。
 ///
 /// 與 TREM-Tauri 舊版、TREM-Lite 的 `intensity` 色票一致。
@@ -90,8 +105,24 @@ pub fn intensity_label(level: u8) -> &'static str {
     }
 }
 
+/// 把顏色加上透明度（`opacity` 0–1）。
+pub fn fade(color: Color32, opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
 /// 卡片圓角（舊版約 16px）。
 pub const RADIUS_CARD: CornerRadius = CornerRadius::same(16);
+/// EEW 資訊卡外框圓角（舊版 20px）。
+pub const RADIUS_BOX: CornerRadius = CornerRadius::same(20);
+/// EEW 資訊卡標題內層圓角（舊版 16px）。
+pub const RADIUS_INNER: CornerRadius = CornerRadius::same(16);
+/// EEW 震度方塊圓角（72px 方塊的 25%）。
+pub const RADIUS_INTENSITY_BOX: CornerRadius = CornerRadius::same(18);
 /// 膠囊按鈕圓角。
 pub const RADIUS_PILL: CornerRadius = CornerRadius::same(18);
 /// 列表項圓角。
