@@ -8,3 +8,5 @@
 *.wav binary
 *.mp3 binary
 *.onnx binary
+*.ttf binary
+*.otf binary

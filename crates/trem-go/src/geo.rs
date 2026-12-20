@@ -1,0 +1,232 @@
+//! 座標投影與地圖視窗。
+//!
+//! 底圖是內建的向量資料（見 `assets/map/`），不使用 tile server。
+//! 投影採等距圓柱投影並以臺灣所在緯度做 cos 修正 —— 對一個南北狹長的島來說，
+//! 這比 Mercator 接近舊版用起來的手感，形變也小到看不出來。
+
+use egui::{Pos2, Rect, Vec2};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+/// 臺灣所在緯度（約 23.5°N）的 cos 值。
+pub const COS_LAT: f64 = 0.917;
+
+/// 經緯度 → 平面座標。
+///
+/// y 軸朝下（與螢幕一致），所以緯度取負。
+pub fn project(lon: f64, lat: f64) -> Vec2 {
+    Vec2::new((lon * COS_LAT) as f32, -(lat as f32))
+}
+
+/// 縮放上下限（每平面單位的像素數）。
+pub const MIN_ZOOM: f32 = 40.0;
+pub const MAX_ZOOM: f32 = 6000.0;
+
+/// 地圖視窗：中心點與縮放。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapView {
+    /// 視窗中心（平面座標）。
+    pub center: Vec2,
+    /// 每個平面單位畫幾個像素。
+    pub zoom: f32,
+}
+
+impl MapView {
+    /// 預設視角 —— 臺灣本島置中。
+    pub fn taiwan() -> Self {
+        Self {
+            center: project(120.95, 23.75),
+            zoom: 190.0,
+        }
+    }
+
+    /// 平面座標 → 螢幕座標。
+    pub fn to_screen(&self, plane: Vec2, rect: Rect) -> Pos2 {
+        rect.center() + (plane - self.center) * self.zoom
+    }
+
+    /// 螢幕座標 → 平面座標。
+    pub fn to_plane(&self, pos: Pos2, rect: Rect) -> Vec2 {
+        self.center + (pos - rect.center()) / self.zoom
+    }
+
+    /// 以 `anchor` 為不動點縮放。
+    pub fn zoom_at(&mut self, factor: f32, anchor: Pos2, rect: Rect) {
+        let before = self.to_plane(anchor, rect);
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let after = self.to_plane(anchor, rect);
+        self.center += before - after;
+    }
+
+    /// 平移（`delta` 是螢幕上的拖曳量）。
+    pub fn pan(&mut self, delta: Vec2) {
+        self.center -= delta / self.zoom;
+    }
+
+    /// 讓 `bounds` 剛好塞進 `rect`，並留一點邊距。
+    pub fn fit(&mut self, bounds: Rect, rect: Rect, margin: f32) {
+        let size = bounds.size();
+        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let zoom_x = (rect.width() - margin * 2.0).max(1.0) / size.x;
+        let zoom_y = (rect.height() - margin * 2.0).max(1.0) / size.y;
+        self.zoom = zoom_x.min(zoom_y).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = bounds.center();
+    }
+}
+
+/// GeoJSON 的 FeatureCollection。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FeatureCollection {
+    #[serde(default)]
+    pub features: Vec<Feature>,
+}
+
+/// 一個 feature。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Feature {
+    #[serde(default)]
+    pub properties: Option<Properties>,
+    pub geometry: Geometry,
+}
+
+/// feature 的屬性 —— 只取我們用得到的欄位。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Properties {
+    #[serde(rename = "COUNTYNAME", default)]
+    pub county: Option<String>,
+    #[serde(rename = "TOWNNAME", default)]
+    pub town: Option<String>,
+}
+
+/// GeoJSON 的幾何 —— 只支援 Polygon 與 MultiPolygon。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum Geometry {
+    Polygon {
+        coordinates: Vec<Vec<[f64; 2]>>,
+    },
+    MultiPolygon {
+        coordinates: Vec<Vec<Vec<[f64; 2]>>>,
+    },
+}
+
+impl Geometry {
+    /// 展開成「多邊形」的串列，每個多邊形是「環」的串列。
+    ///
+    /// 第一個環是外環，其餘是洞。
+    pub fn polygons(&self) -> Vec<&Vec<Vec<[f64; 2]>>> {
+        match self {
+            Self::Polygon { coordinates } => vec![coordinates],
+            Self::MultiPolygon { coordinates } => coordinates.iter().collect(),
+        }
+    }
+}
+
+/// `region.json` 的一個鄉鎮。
+///
+/// 目前只用到代碼；經緯度與場址放大係數（`site`）留到 ML 震度預估階段再補。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Region {
+    /// 鄉鎮代碼。
+    pub code: u32,
+}
+
+/// `region.json` —— `{縣市: {鄉鎮: Region}}`。
+pub type Regions = HashMap<String, HashMap<String, Region>>;
+
+/// 內建的鄉鎮對照表。
+pub const REGION_JSON: &str = include_str!("../assets/map/region.json");
+
+/// 載入鄉鎮對照表。
+pub fn load_regions() -> Result<Regions, String> {
+    serde_json::from_str(REGION_JSON).map_err(|error| error.to_string())
+}
+
+/// 鄉鎮代碼 →（縣市, 鄉鎮）。
+///
+/// 測站清單只給代碼，顯示時要靠這張表換成地名。
+pub fn region_names(regions: &Regions) -> HashMap<u32, (String, String)> {
+    let mut names = HashMap::new();
+    for (county, towns) in regions {
+        for (town, region) in towns {
+            names.insert(region.code, (county.clone(), town.clone()));
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_keeps_north_up() {
+        let north = project(121.0, 25.0);
+        let south = project(121.0, 22.0);
+        assert!(north.y < south.y, "緯度高的應該在螢幕上方");
+    }
+
+    #[test]
+    fn screen_and_plane_round_trip() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let view = MapView::taiwan();
+        let plane = project(120.9, 23.7);
+        let screen = view.to_screen(plane, rect);
+        let back = view.to_plane(screen, rect);
+        assert!((back - plane).length() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchor_fixed() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let mut view = MapView::taiwan();
+        let anchor = Pos2::new(300.0, 200.0);
+        let before = view.to_plane(anchor, rect);
+        view.zoom_at(2.0, anchor, rect);
+        let after = view.to_plane(anchor, rect);
+        assert!((before - after).length() < 1e-3, "縮放時錨點不該移動");
+    }
+
+    #[test]
+    fn zoom_is_clamped() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let mut view = MapView::taiwan();
+        for _ in 0..50 {
+            view.zoom_at(4.0, rect.center(), rect);
+        }
+        assert_eq!(view.zoom, MAX_ZOOM);
+        for _ in 0..50 {
+            view.zoom_at(0.25, rect.center(), rect);
+        }
+        assert_eq!(view.zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn parses_a_feature_collection() {
+        let raw = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"COUNTYNAME":"測試縣"},
+             "geometry":{"type":"Polygon","coordinates":[[[121.0,25.0],[122.0,25.0],[122.0,24.0],[121.0,25.0]]]}},
+            {"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":[
+                [[[120.0,23.0],[121.0,23.0],[120.0,22.0],[120.0,23.0]]],
+                [[[119.0,22.0],[120.0,22.0],[119.0,21.0],[119.0,22.0]]]]}}]}"#;
+        let collection: FeatureCollection = serde_json::from_str(raw).unwrap();
+        assert_eq!(collection.features.len(), 2);
+        assert_eq!(
+            collection.features[0]
+                .properties
+                .as_ref()
+                .unwrap()
+                .county
+                .as_deref(),
+            Some("測試縣")
+        );
+        assert_eq!(collection.features[0].geometry.polygons().len(), 1);
+        assert_eq!(collection.features[1].geometry.polygons().len(), 2);
+        assert!(
+            collection.features[1].properties.is_none(),
+            "沒有 properties 的 feature 要能解析"
+        );
+    }
+}

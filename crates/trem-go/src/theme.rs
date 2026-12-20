@@ -1,0 +1,142 @@
+//! 配色與字體 —— 對齊 TREM-Tauri 舊版的設計系統。
+//!
+//! 舊版是 Material 3 的 HSL token，扁平設計（無陰影、無模糊），
+//! 只靠圓角矩形、圓形與文字堆出層次。這裡把 token 抄成常數，
+//! 讓 egui 畫出來的畫面與舊版一致。
+
+use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, Visuals};
+
+/// 應用程式背景（地圖的海域）。
+pub const BACKGROUND: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+/// 背景變體 —— 周邊國家的陸地。
+pub const BACKGROUND_VARIANT: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x2e);
+/// 卡片底色 —— 臺灣陸地、右側面板的卡片。
+pub const SURFACE_VARIANT: Color32 = Color32::from_rgb(0x38, 0x38, 0x38);
+/// 表面 —— 卡片內的按鈕、膠囊、列表項。
+pub const SURFACE: Color32 = Color32::from_rgb(0x4d, 0x4d, 0x4d);
+
+/// 主要文字。
+pub const TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+/// 次要文字（時間、單位、說明）。
+pub const MUTED: Color32 = Color32::from_rgb(0xb0, 0xb0, 0xb0);
+/// 更弱的文字（編號、註記）。
+pub const FAINT: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
+
+/// 縣市邊界線。
+pub const BORDER: Color32 = Color32::from_rgb(0x6e, 0x6e, 0x6e);
+/// 鄉鎮邊界線（比縣市淡）。
+pub const BORDER_TOWN: Color32 = Color32::from_rgb(0x52, 0x52, 0x52);
+
+/// 警報紅 —— EEW 卡片外框與波前圓。
+pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
+/// 測站平常的藍點。
+pub const STATION: Color32 = Color32::from_rgb(0x00, 0x2b, 0xff);
+/// 沒在運作的測站。
+pub const STATION_OFF: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x6b);
+/// 選中測站的光環。
+pub const STATION_RING: Color32 = Color32::from_rgb(0x8f, 0xd3, 0xff);
+
+/// 震度 10 級色票，索引即級數（0–9）。
+///
+/// 與 TREM-Tauri 舊版、TREM-Lite 的 `intensity` 色票一致。
+pub const INTENSITY: [Color32; 10] = [
+    Color32::from_rgb(0x20, 0x20, 0x20), // 0
+    Color32::from_rgb(0x00, 0x40, 0x80), // 1
+    Color32::from_rgb(0x00, 0x70, 0xe0), // 2
+    Color32::from_rgb(0x1e, 0x96, 0x32), // 3
+    Color32::from_rgb(0xff, 0xc8, 0x00), // 4
+    Color32::from_rgb(0xff, 0x96, 0x00), // 5 弱
+    Color32::from_rgb(0xff, 0x64, 0x00), // 5 強
+    Color32::from_rgb(0xff, 0x00, 0x00), // 6 弱
+    Color32::from_rgb(0xc0, 0x00, 0x00), // 6 強
+    Color32::from_rgb(0x96, 0x00, 0xc8), // 7
+];
+
+/// 震度色塊上的文字色。
+///
+/// 4 級與 5 弱是亮黃／亮橘，白字看不清，改用黑字。
+pub fn intensity_text_color(level: u8) -> Color32 {
+    if matches!(level, 4 | 5) {
+        Color32::from_rgb(0x1a, 0x1a, 0x1a)
+    } else {
+        TEXT
+    }
+}
+
+/// 震度級數的短標籤。
+///
+/// 5 弱／5 強／6 弱／6 強用上下標符號，與舊版顯示一致。
+pub fn intensity_label(level: u8) -> &'static str {
+    match level {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5⁻",
+        6 => "5⁺",
+        7 => "6⁻",
+        8 => "6⁺",
+        _ => "7",
+    }
+}
+
+/// 卡片圓角（舊版約 16px）。
+pub const RADIUS_CARD: CornerRadius = CornerRadius::same(16);
+/// 膠囊按鈕圓角。
+pub const RADIUS_PILL: CornerRadius = CornerRadius::same(18);
+/// 列表項圓角。
+pub const RADIUS_ITEM: CornerRadius = CornerRadius::same(12);
+/// 震度色塊圓角。
+pub const RADIUS_BADGE: CornerRadius = CornerRadius::same(10);
+
+/// 字體名稱 —— 對應 [`crate::fonts`] 載入的字型。
+pub const FONT_LATO: &str = "lato";
+pub const FONT_LATO_BOLD: &str = "lato-bold";
+pub const FONT_NOTO: &str = "noto-sans-tc";
+
+/// 內文用 Lato（拉丁字母與數字），中文自動 fallback 到 Noto Sans TC。
+pub fn body(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+/// 粗體 —— 舊版的地名與標題用粗體。
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FONT_LATO_BOLD.into()))
+}
+
+/// 建立與舊版一致的深色 Visuals。
+pub fn visuals() -> Visuals {
+    let mut visuals = Visuals::dark();
+    visuals.panel_fill = BACKGROUND;
+    visuals.window_fill = SURFACE_VARIANT;
+    visuals.extreme_bg_color = BACKGROUND;
+    visuals.faint_bg_color = BACKGROUND_VARIANT;
+    visuals.override_text_color = Some(TEXT);
+    visuals.window_stroke = Stroke::NONE;
+    visuals.window_corner_radius = RADIUS_CARD;
+    visuals.selection.bg_fill = STATION.linear_multiply(0.6);
+    visuals.selection.stroke = Stroke::new(1.0, STATION_RING);
+
+    // 舊版是扁平設計：所有狀態的陰影都關掉。
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = RADIUS_PILL;
+        widget.bg_stroke = Stroke::NONE;
+        widget.expansion = 0.0;
+    }
+    visuals.widgets.noninteractive.bg_fill = SURFACE_VARIANT;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+    visuals.widgets.inactive.bg_fill = SURFACE;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.bg_fill = SURFACE.linear_multiply(1.25);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.bg_fill = SURFACE.linear_multiply(1.5);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals
+}

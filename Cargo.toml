@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/trem-core", "crates/trem-cli"]
+members = ["crates/trem-core", "crates/trem-cli", "crates/trem-go"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,6 +27,15 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
 ] }
 futures-util = "0.3"
+# 只用 glow（OpenGL）後端 —— wgpu 會多拉一大串依賴，CI 與執行檔都會變重。
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "links",
+    "x11",
+    "wayland",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }

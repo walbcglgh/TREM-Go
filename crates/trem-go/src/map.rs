@@ -1,0 +1,465 @@
+//! 向量底圖 —— 內建的行政區與周邊國家邊界。
+//!
+//! 資料在編譯期用 `include_str!` 併進執行檔，執行期不打任何網路請求。
+//! 啟動時把每個多邊形三角化一次（見 [`crate::triangulate`]），
+//! 畫的時候只做「平面座標 → 螢幕座標」的轉換。
+
+use crate::geo::{project, Feature, FeatureCollection, Geometry, MapView};
+use crate::theme;
+use crate::triangulate::triangulate;
+use egui::{epaint::PathShape, pos2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use serde::Deserialize;
+use std::sync::Arc;
+
+const COUNTY_JSON: &str = include_str!("../assets/map/tw_county.json");
+const TOWN_JSON: &str = include_str!("../assets/map/tw_town.json");
+const CN_JSON: &str = include_str!("../assets/map/cn.json");
+const JP_JSON: &str = include_str!("../assets/map/jp.json");
+const KP_JSON: &str = include_str!("../assets/map/kp.json");
+const KR_JSON: &str = include_str!("../assets/map/kr.json");
+
+/// 縮放超過這個值才畫鄉鎮邊界 —— 整個臺灣的視角下畫 368 個鄉鎮只會糊成一片。
+pub const TOWN_ZOOM_THRESHOLD: f32 = 520.0;
+
+/// 一個三角化過的多邊形。
+#[derive(Debug, Clone)]
+pub struct Polygon {
+    /// 平面座標的頂點（橋接洞時可能含重複點）。
+    pub vertices: Vec<Vec2>,
+    /// 三角形索引，指向 `vertices`。
+    pub triangles: Vec<[u32; 3]>,
+    /// 原始的環（第一個是外環，其餘是洞），畫邊界線用。
+    pub rings: Vec<Vec<Vec2>>,
+    /// 平面座標下的包圍盒。
+    pub bounds: Rect,
+}
+
+/// 一個行政區 —— 可能由多個多邊形組成（例如連江縣的 19 個島）。
+#[derive(Debug, Clone)]
+pub struct District {
+    pub name: String,
+    pub polygons: Vec<Polygon>,
+    pub bounds: Rect,
+}
+
+/// 一層底圖。
+#[derive(Debug, Clone, Default)]
+pub struct Layer {
+    pub districts: Vec<District>,
+    pub bounds: Rect,
+}
+
+/// GeoJSON 的 GeometryCollection —— `cn.json` 與 `jp.json` 用這個格式。
+#[derive(Debug, Deserialize)]
+struct GeometryCollection {
+    #[serde(default)]
+    geometries: Vec<Geometry>,
+}
+
+impl Layer {
+    /// 從 FeatureCollection 建立，行政區名稱取自 `name_of`。
+    fn from_features(features: &[Feature], name_of: impl Fn(&Feature) -> String) -> Self {
+        let districts: Vec<District> = features
+            .iter()
+            .map(|feature| {
+                let polygons: Vec<Polygon> = feature
+                    .geometry
+                    .polygons()
+                    .into_iter()
+                    .filter_map(|rings| build_polygon(rings))
+                    .collect();
+                District {
+                    name: name_of(feature),
+                    bounds: bounds_of(polygons.iter().map(|p| p.bounds)),
+                    polygons,
+                }
+            })
+            .filter(|district| !district.polygons.is_empty())
+            .collect();
+
+        Self {
+            bounds: bounds_of(districts.iter().map(|d| d.bounds)),
+            districts,
+        }
+    }
+
+    fn from_collection(json: &str, name_of: impl Fn(&Feature) -> String) -> Result<Self, String> {
+        let collection: FeatureCollection =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        Ok(Self::from_features(&collection.features, name_of))
+    }
+
+    fn from_geometries(json: &str) -> Result<Self, String> {
+        let collection: GeometryCollection =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        let features: Vec<Feature> = collection
+            .geometries
+            .into_iter()
+            .map(|geometry| Feature {
+                properties: None,
+                geometry,
+            })
+            .collect();
+        Ok(Self::from_features(&features, |_| String::new()))
+    }
+}
+
+/// 把 GeoJSON 的一個多邊形（外環 + 洞）建成 [`Polygon`]。
+fn build_polygon(rings: &[Vec<[f64; 2]>]) -> Option<Polygon> {
+    let outer: Vec<Vec2> = rings
+        .first()?
+        .iter()
+        .map(|&[lon, lat]| project(lon, lat))
+        .collect();
+    if outer.len() < 3 {
+        return None;
+    }
+    let holes: Vec<Vec<Vec2>> = rings[1..]
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|&[lon, lat]| project(lon, lat))
+                .collect::<Vec<Vec2>>()
+        })
+        .filter(|ring| ring.len() >= 3)
+        .collect();
+
+    let triangulation = triangulate(&outer, &holes);
+    if triangulation.triangles.is_empty() {
+        return None;
+    }
+
+    let mut all_rings = Vec::with_capacity(1 + holes.len());
+    all_rings.push(outer);
+    all_rings.extend(holes);
+
+    Some(Polygon {
+        vertices: triangulation.vertices,
+        triangles: triangulation.triangles,
+        bounds: bounds_of(all_rings.iter().map(|ring| bounds_of_ring(ring))),
+        rings: all_rings,
+    })
+}
+
+fn bounds_of_ring(ring: &[Vec2]) -> Rect {
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for point in ring {
+        min = min.min(*point);
+        max = max.max(*point);
+    }
+    Rect::from_min_max(pos2(min.x, min.y), pos2(max.x, max.y))
+}
+
+fn bounds_of(rects: impl Iterator<Item = Rect>) -> Rect {
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for rect in rects {
+        min = min.min(rect.min.to_vec2());
+        max = max.max(rect.max.to_vec2());
+    }
+    if !min.x.is_finite() || !max.x.is_finite() {
+        return Rect::NOTHING;
+    }
+    Rect::from_min_max(pos2(min.x, min.y), pos2(max.x, max.y))
+}
+
+/// 底圖快取的鍵 —— 視窗、畫面範圍或著色變了才重算。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CacheKey {
+    view: MapView,
+    rect: Rect,
+    revision: u64,
+}
+
+/// 整張底圖。
+pub struct Map {
+    /// 周邊國家（中國、日本、韓國、北韓）。
+    pub neighbors: Layer,
+    /// 22 個縣市。
+    pub counties: Layer,
+    /// 368 個鄉鎮。
+    pub towns: Layer,
+    key: Option<CacheKey>,
+    shapes: Vec<Shape>,
+}
+
+impl Map {
+    /// 載入並三角化所有底圖。
+    pub fn load() -> Result<Self, String> {
+        let counties = Layer::from_collection(COUNTY_JSON, |feature| {
+            feature
+                .properties
+                .as_ref()
+                .and_then(|p| p.county.clone())
+                .unwrap_or_default()
+        })?;
+        let towns = Layer::from_collection(TOWN_JSON, |feature| {
+            feature
+                .properties
+                .as_ref()
+                .and_then(|p| p.town.clone())
+                .unwrap_or_default()
+        })?;
+
+        let mut neighbors = Layer::default();
+        for json in [CN_JSON, JP_JSON] {
+            let layer = Layer::from_geometries(json)?;
+            neighbors.districts.extend(layer.districts);
+        }
+        for json in [KP_JSON, KR_JSON] {
+            let layer = Layer::from_collection(json, |_| String::new())?;
+            neighbors.districts.extend(layer.districts);
+        }
+        neighbors.bounds = bounds_of(neighbors.districts.iter().map(|d| d.bounds));
+
+        Ok(Self {
+            neighbors,
+            counties,
+            towns,
+            key: None,
+            shapes: Vec::new(),
+        })
+    }
+
+    /// 畫底圖。
+    ///
+    /// `county_colors` 與 `town_colors` 是各行政區的填色（長度需等於行政區數）；
+    /// `revision` 只要在著色改變時遞增即可，底圖會據此判斷要不要重算。
+    pub fn paint(
+        &mut self,
+        painter: &Painter,
+        view: MapView,
+        rect: Rect,
+        revision: u64,
+        county_colors: &[Color32],
+        town_colors: &[Color32],
+    ) {
+        let key = CacheKey {
+            view,
+            rect,
+            revision,
+        };
+        if self.key != Some(key) {
+            self.shapes.clear();
+            let neighbor_colors = vec![theme::BACKGROUND_VARIANT; self.neighbors.districts.len()];
+            push_layer(
+                &self.neighbors,
+                &mut self.shapes,
+                view,
+                rect,
+                &neighbor_colors,
+                // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
+                Stroke::NONE,
+            );
+            push_layer(
+                &self.counties,
+                &mut self.shapes,
+                view,
+                rect,
+                county_colors,
+                Stroke::new(1.0, theme::BORDER),
+            );
+            if view.zoom >= TOWN_ZOOM_THRESHOLD {
+                push_layer(
+                    &self.towns,
+                    &mut self.shapes,
+                    view,
+                    rect,
+                    town_colors,
+                    Stroke::new(1.0, theme::BORDER_TOWN),
+                );
+            }
+            self.key = Some(key);
+        }
+        painter.extend(self.shapes.iter().cloned());
+    }
+
+    /// 螢幕座標 `pos` 落在哪個鄉鎮裡。
+    ///
+    /// 只有在真的落在某個鄉鎮的多邊形內才回傳，落在海上就是 `None`。
+    pub fn town_at(&self, pos: Pos2, view: MapView, rect: Rect) -> Option<usize> {
+        let plane = view.to_plane(pos, rect);
+        let point = pos2(plane.x, plane.y);
+        for (index, district) in self.towns.districts.iter().enumerate() {
+            for polygon in &district.polygons {
+                if polygon.bounds.contains(point) && point_in_polygon(plane, polygon) {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn point_in_polygon(point: Vec2, polygon: &Polygon) -> bool {
+    polygon.rings.iter().all(|ring| {
+        let n = ring.len();
+        let mut inside = false;
+        for (i, &a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % n];
+            if (a.y > point.y) != (b.y > point.y) {
+                let x = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                if x > point.x {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    })
+}
+
+/// 把一層的多邊形轉成螢幕座標的 shape。
+fn push_layer(
+    layer: &Layer,
+    shapes: &mut Vec<Shape>,
+    view: MapView,
+    rect: Rect,
+    colors: &[Color32],
+    stroke: Stroke,
+) {
+    for (index, district) in layer.districts.iter().enumerate() {
+        let color = colors.get(index).copied().unwrap_or(theme::SURFACE_VARIANT);
+        for polygon in &district.polygons {
+            let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
+            let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
+            if !Rect::from_min_max(min, max).intersects(rect) {
+                continue;
+            }
+
+            let mut mesh = Mesh::default();
+            mesh.vertices.reserve(polygon.vertices.len());
+            for vertex in &polygon.vertices {
+                mesh.colored_vertex(view.to_screen(*vertex, rect), color);
+            }
+            mesh.indices.reserve(polygon.triangles.len() * 3);
+            for triangle in &polygon.triangles {
+                mesh.indices.extend_from_slice(triangle);
+            }
+            shapes.push(Shape::Mesh(Arc::new(mesh)));
+
+            if stroke.is_empty() {
+                continue;
+            }
+            for ring in &polygon.rings {
+                let points: Vec<Pos2> = ring.iter().map(|p| view.to_screen(*p, rect)).collect();
+                shapes.push(Shape::Path(PathShape::closed_line(points, stroke)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring_area(ring: &[Vec2]) -> f32 {
+        let n = ring.len();
+        let mut sum = 0.0f32;
+        for (i, &a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % n];
+            sum += a.x * b.y - b.x * a.y;
+        }
+        sum.abs() * 0.5
+    }
+
+    fn mesh_area(polygon: &Polygon) -> f32 {
+        polygon
+            .triangles
+            .iter()
+            .map(|&[a, b, c]| {
+                let (pa, pb, pc) = (
+                    polygon.vertices[a as usize],
+                    polygon.vertices[b as usize],
+                    polygon.vertices[c as usize],
+                );
+                ((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x)).abs() * 0.5
+            })
+            .sum()
+    }
+
+    #[test]
+    fn loads_all_layers() {
+        let map = Map::load().expect("底圖應該能載入");
+        assert_eq!(map.counties.districts.len(), 22, "臺灣有 22 個縣市");
+        assert_eq!(map.towns.districts.len(), 368, "368 個鄉鎮");
+        assert!(!map.neighbors.districts.is_empty());
+    }
+
+    #[test]
+    fn triangulation_covers_every_district() {
+        let map = Map::load().expect("底圖應該能載入");
+        for layer in [&map.counties, &map.towns, &map.neighbors] {
+            for district in &layer.districts {
+                for polygon in &district.polygons {
+                    assert!(
+                        !polygon.triangles.is_empty(),
+                        "{} 有多邊形沒被三角化",
+                        district.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triangulated_area_matches_ring_area() {
+        let map = Map::load().expect("底圖應該能載入");
+        // 允許一點誤差：橋接與去重會讓面積有極小的出入。
+        let mut checked = 0;
+        for layer in [&map.counties, &map.towns] {
+            for district in &layer.districts {
+                for polygon in &district.polygons {
+                    let expected: f32 = polygon
+                        .rings
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ring)| {
+                            if i == 0 {
+                                ring_area(ring)
+                            } else {
+                                -ring_area(ring)
+                            }
+                        })
+                        .sum();
+                    let actual = mesh_area(polygon);
+                    assert!(
+                        (actual - expected).abs() <= expected * 0.01 + 1e-6,
+                        "{} 的面積不符：環 {} vs 三角 {}",
+                        district.name,
+                        expected,
+                        actual
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 400, "應該檢查到四百多個多邊形");
+    }
+
+    #[test]
+    fn new_taipei_keeps_its_hole() {
+        let map = Map::load().expect("底圖應該能載入");
+        let district = map
+            .counties
+            .districts
+            .iter()
+            .find(|d| d.name == "新北市")
+            .expect("應該有新北市");
+        assert!(
+            district.polygons.iter().any(|p| p.rings.len() > 1),
+            "新北市應該有一個洞（臺北市）"
+        );
+    }
+
+    #[test]
+    fn county_names_are_loaded() {
+        let map = Map::load().expect("底圖應該能載入");
+        for name in ["臺北市", "新北市", "花蓮縣", "連江縣", "屏東縣"] {
+            assert!(
+                map.counties.districts.iter().any(|d| d.name == name),
+                "缺少 {name}"
+            );
+        }
+    }
+}
