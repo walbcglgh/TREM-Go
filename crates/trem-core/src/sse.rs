@@ -14,8 +14,8 @@
 //!
 //! `data` 欄位是 base64(gzip(payload))；不是的話原樣回傳。
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use flate2::read::GzDecoder;
 use std::io::Read;
 
@@ -126,8 +126,8 @@ pub fn decode_payload(data: &str) -> Result<String, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::Compression;
     use flate2::write::GzEncoder;
+    use flate2::Compression;
     use std::io::Write;
 
     fn gzip_base64(text: &str) -> String {
