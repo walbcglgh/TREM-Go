@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// 整體設定。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub audio: AudioConfig,
@@ -51,16 +51,6 @@ pub struct LocationConfig {
     pub area: String,
     /// 所在地測站 ID（保留欄位，目前沒用到）。
     pub station: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            audio: AudioConfig::default(),
-            behavior: BehaviorConfig::default(),
-            location: LocationConfig::default(),
-        }
-    }
 }
 
 impl Default for AudioConfig {
