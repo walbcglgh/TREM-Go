@@ -72,7 +72,7 @@ impl MapView {
         let zoom_x = (rect.width() - margin * 2.0).max(1.0) / size.x;
         let zoom_y = (rect.height() - margin * 2.0).max(1.0) / size.y;
         self.zoom = zoom_x.min(zoom_y).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.center = bounds.center();
+        self.center = bounds.center().to_vec2();
     }
 }
 

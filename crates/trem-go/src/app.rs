@@ -322,7 +322,7 @@ impl TremGo {
 
     /// 右側浮動面板。
     fn side_panel(&mut self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("side"))
+        egui::Area::new(egui::Id::unique("side"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE, EDGE))
             .show(ctx, |ui| {
                 ui.set_width(SIDE_WIDTH);
@@ -428,7 +428,7 @@ impl TremGo {
 
     /// 左上角的「主頁」膠囊與圓形圖示按鈕。
     fn top_left(&mut self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("top-left"))
+        egui::Area::new(egui::Id::unique("top-left"))
             .anchor(Align2::LEFT_TOP, Vec2::new(EDGE, EDGE))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
@@ -445,7 +445,7 @@ impl TremGo {
 
     /// 左下角的時間。
     fn bottom_left(&self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("bottom-left"))
+        egui::Area::new(egui::Id::unique("bottom-left"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE))
             .show(ctx, |ui| {
                 ui.label(
@@ -461,7 +461,7 @@ impl TremGo {
         if !self.show_legend {
             return;
         }
-        egui::Area::new(egui::Id::new("legend"))
+        egui::Area::new(egui::Id::unique("legend"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE - 28.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -491,7 +491,7 @@ impl TremGo {
         let Some(notice) = &self.notice else {
             return;
         };
-        egui::Area::new(egui::Id::new("notice"))
+        egui::Area::new(egui::Id::unique("notice"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, EDGE))
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -519,7 +519,7 @@ impl TremGo {
         if district.name.is_empty() {
             return;
         }
-        egui::Area::new(egui::Id::new("town-tooltip"))
+        egui::Area::new(egui::Id::unique("town-tooltip"))
             .fixed_pos(pos + Vec2::new(14.0, 14.0))
             .show(ctx, |ui| {
                 egui::Frame::new()

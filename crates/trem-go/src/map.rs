@@ -43,10 +43,20 @@ pub struct District {
 }
 
 /// 一層底圖。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Layer {
     pub districts: Vec<District>,
     pub bounds: Rect,
+}
+
+/// `Rect` 沒有 `Default`，空的一層用 `Rect::NOTHING` 當 bounds。
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            districts: Vec::new(),
+            bounds: Rect::NOTHING,
+        }
+    }
 }
 
 /// GeoJSON 的 GeometryCollection —— `cn.json` 與 `jp.json` 用這個格式。
