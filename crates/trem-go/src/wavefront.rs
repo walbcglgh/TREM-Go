@@ -19,6 +19,14 @@ const CIRCLE_STEPS: usize = 96;
 /// S 波漸層的取樣點數。
 const FILL_STEPS: usize = 48;
 
+fn wave_color(status: Status) -> Color32 {
+    if status == Status::Alert {
+        theme::WAVE_S_ALERT
+    } else {
+        theme::WAVE_S_WARN
+    }
+}
+
 /// S 波漸層的填色（畫在底圖之前，海面上才看得到）。
 pub fn paint_s_fill(
     painter: &Painter,
@@ -27,17 +35,26 @@ pub fn paint_s_fill(
     view: MapView,
     rect: Rect,
 ) {
-    if eew.status == Status::Cancel || wave.s <= 0.0 {
+    paint_s_fill_at(painter, eew.lat, eew.lon, eew.status, wave, view, rect);
+}
+
+/// 同 [`paint_s_fill`]，但接受任意震源座標 —— RTS 自己追蹤到的地震也用得上。
+pub fn paint_s_fill_at(
+    painter: &Painter,
+    lat: f64,
+    lon: f64,
+    status: Status,
+    wave: &WaveDistance,
+    view: MapView,
+    rect: Rect,
+) {
+    if status == Status::Cancel || wave.s <= 0.0 {
         return;
     }
-    let color = if eew.status == Status::Alert {
-        theme::WAVE_S_ALERT
-    } else {
-        theme::WAVE_S_WARN
-    };
-    let center = view.to_screen(project(eew.lon, eew.lat), rect);
-    let inner = ring_points(eew.lat, eew.lon, wave.s * 0.5, view, rect, FILL_STEPS);
-    let outer = ring_points(eew.lat, eew.lon, wave.s, view, rect, FILL_STEPS);
+    let color = wave_color(status);
+    let center = view.to_screen(project(lon, lat), rect);
+    let inner = ring_points(lat, lon, wave.s * 0.5, view, rect, FILL_STEPS);
+    let outer = ring_points(lat, lon, wave.s, view, rect, FILL_STEPS);
 
     // 舊版 radialGradient：0% → 1%、50% → 5%、100% → 20% 透明度。
     let alpha = |fraction: f32| -> Color32 {
@@ -84,22 +101,53 @@ pub fn paint_rings(
     view: MapView,
     rect: Rect,
 ) {
-    if eew.status == Status::Cancel {
+    paint_rings_at(painter, eew.lat, eew.lon, eew.status, wave, view, rect);
+}
+
+/// 同 [`paint_rings`]，但接受任意震源座標。
+pub fn paint_rings_at(
+    painter: &Painter,
+    lat: f64,
+    lon: f64,
+    status: Status,
+    wave: &WaveDistance,
+    view: MapView,
+    rect: Rect,
+) {
+    if status == Status::Cancel {
         return;
     }
     if wave.p > 0.0 {
-        let points = ring_points(eew.lat, eew.lon, wave.p, view, rect, CIRCLE_STEPS);
+        let points = ring_points(lat, lon, wave.p, view, rect, CIRCLE_STEPS);
         painter.add(Shape::closed_line(points, Stroke::new(2.0, theme::WAVE_P)));
     }
     if wave.s > 0.0 {
-        let color = if eew.status == Status::Alert {
-            theme::WAVE_S_ALERT
-        } else {
-            theme::WAVE_S_WARN
-        };
-        let points = ring_points(eew.lat, eew.lon, wave.s, view, rect, CIRCLE_STEPS);
-        painter.add(Shape::closed_line(points, Stroke::new(2.0, color)));
+        let points = ring_points(lat, lon, wave.s, view, rect, CIRCLE_STEPS);
+        painter.add(Shape::closed_line(
+            points,
+            Stroke::new(2.0, wave_color(status)),
+        ));
     }
+}
+
+/// 只畫 S 波前圓 —— TREM-Lite 在 `rts.eq` 非空時用這個代替偵測框。
+pub fn paint_s_ring_at(
+    painter: &Painter,
+    lat: f64,
+    lon: f64,
+    status: Status,
+    wave: &WaveDistance,
+    view: MapView,
+    rect: Rect,
+) {
+    if status == Status::Cancel || wave.s <= 0.0 {
+        return;
+    }
+    let points = ring_points(lat, lon, wave.s, view, rect, CIRCLE_STEPS);
+    painter.add(Shape::closed_line(
+        points,
+        Stroke::new(2.0, wave_color(status)),
+    ));
 }
 
 /// 震央的叉叉 —— 白框紅心，與舊版 `CrossMarker` 一樣。

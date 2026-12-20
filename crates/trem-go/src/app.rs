@@ -120,6 +120,8 @@ pub struct TremGo {
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
+    /// RTS 自行追蹤中的地震 `[lat, lon, depth_km, origin_s]`。
+    rts_eq: Vec<[f64; 4]>,
     reports: Vec<ReportListItem>,
     /// 最新的震度速報（收到更新報數才覆蓋）。
     shake: Option<ShakeReport>,
@@ -182,6 +184,7 @@ impl TremGo {
             board: EewBoard::default(),
             stations: Vec::new(),
             reading: HashMap::new(),
+            rts_eq: Vec::new(),
             reports: Vec::new(),
             shake: None,
             connection: Connection::Connecting,
@@ -254,6 +257,7 @@ impl TremGo {
         match event {
             Event::Rts(frame) => {
                 self.reading = frame.stations;
+                self.rts_eq = frame.eq;
                 self.revision += 1;
             }
             Event::Eew(list) => {
@@ -466,6 +470,25 @@ impl TremGo {
             let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
             wavefront::paint_s_fill(painter, eew, &wave, self.view, rect);
         }
+        if self.board.active().is_empty() {
+            for eq in &self.rts_eq {
+                if eq[3] == 0.0 {
+                    continue;
+                }
+                let wave = self
+                    .travel
+                    .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
+                wavefront::paint_s_fill_at(
+                    painter,
+                    eq[0],
+                    eq[1],
+                    Status::Warn,
+                    &wave,
+                    self.view,
+                    rect,
+                );
+            }
+        }
     }
 
     /// P/S 波前圓與震央叉叉（底圖之後）。
@@ -484,6 +507,25 @@ impl TremGo {
                 rect,
                 blink || eew.status == Status::Cancel,
             );
+        }
+        if self.board.active().is_empty() {
+            for eq in &self.rts_eq {
+                if eq[3] == 0.0 {
+                    continue;
+                }
+                let wave = self
+                    .travel
+                    .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
+                wavefront::paint_s_ring_at(
+                    painter,
+                    eq[0],
+                    eq[1],
+                    Status::Warn,
+                    &wave,
+                    self.view,
+                    rect,
+                );
+            }
         }
     }
 
