@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+
+# 本機暫存：TREM-Tauri / TREM-Lite 參考資料與評估腳本
+/_ref/
+/_eval/
+
+# WorkBuddy 工作區資料
+/.workbuddy-ai/
+
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,16 @@
+[package]
+name = "trem-cli"
+description = "TREM-Go 的 headless 命令列介面"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "trem-cli"
+path = "src/main.rs"
+
+[dependencies]
+trem-core.workspace = true
+clap.workspace = true

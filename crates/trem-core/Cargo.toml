@@ -1,0 +1,15 @@
+[package]
+name = "trem-core"
+description = "TREM-Go 核心：對接 ExpTech 地震資料 API 與 SSE 即時串流"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+flate2.workspace = true
+base64.workspace = true
