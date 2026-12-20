@@ -208,7 +208,8 @@ impl EewBoard {
         self.active.get(index)
     }
 
-    /// 把一份 `eq.eew.v1` 快照套進來，回傳該處理的訊號。
+    /// 把一份 `eq.eew.v1` 快照套進來，回傳該處理的訊號（僅供測試用）。
+    #[cfg(test)]
     pub fn apply(&mut self, snapshot: &[Eew], now: u64, towns: &[RegionTown]) -> Vec<Signal> {
         self.apply_with_ml(snapshot, now, towns, None)
     }

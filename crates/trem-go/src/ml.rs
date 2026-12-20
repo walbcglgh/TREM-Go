@@ -50,12 +50,8 @@ impl MlModel {
         Ok(Self { model, batch })
     }
 
-    /// 每次推理處理的筆數。
-    pub fn batch(&self) -> usize {
-        self.batch
-    }
-
-    /// 對單一點做預估。
+    /// 對單一點做預估（僅供測試用）。
+    #[cfg(test)]
     pub fn predict(
         &self,
         mag: f64,
