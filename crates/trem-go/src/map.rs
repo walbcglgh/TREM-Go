@@ -429,7 +429,14 @@ mod tests {
     #[test]
     fn triangulated_area_matches_ring_area() {
         let map = Map::load().expect("底圖應該能載入");
-        // 允許一點誤差：橋接與去重會讓面積有極小的出入。
+
+        // 容差以「座標精度」為基準，不是相對比例。
+        //
+        // 平面座標約 110，`f32` 在那裡的最小解析度是 7.6e-6；
+        // 而最小的多邊形面積只有 4.75e-9 —— 面積比座標精度還小一千倍。
+        // 對這種多邊形談相對誤差沒有意義（誤差上限可達 367%），
+        // 所以改成：絕對誤差不得超過 `ulp × 周長`，再加一點橋接與去重的餘裕。
+        let ulp = 8e-6_f64;
         let mut checked = 0;
         for layer in [&map.counties, &map.towns] {
             for district in &layer.districts {
@@ -447,12 +454,30 @@ mod tests {
                         })
                         .sum();
                     let actual = mesh_area(polygon);
+
+                    let perimeter: f64 = polygon
+                        .rings
+                        .iter()
+                        .map(|ring| {
+                            let n = ring.len();
+                            (0..n)
+                                .map(|i| {
+                                    let a = ring[i];
+                                    let b = ring[(i + 1) % n];
+                                    f64::from(a.x - b.x).abs() + f64::from(a.y - b.y).abs()
+                                })
+                                .sum::<f64>()
+                        })
+                        .sum();
+                    let tolerance = ulp * perimeter + expected.abs() * 0.01 + 1e-12;
+
                     assert!(
-                        (actual - expected).abs() <= expected * 0.01 + 1e-9,
-                        "{} 的面積不符：環 {} vs 三角 {}",
+                        (actual - expected).abs() <= tolerance,
+                        "{} 的面積不符：環 {} vs 三角 {}（容差 {}）",
                         district.name,
                         expected,
-                        actual
+                        actual,
+                        tolerance
                     );
                     checked += 1;
                 }
