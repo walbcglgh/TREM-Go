@@ -12,6 +12,7 @@ use crate::estimate::{epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
 use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
+use crate::ml::MlModel;
 use crate::theme;
 use crate::travel::TravelTable;
 use crate::tray::{Tray, TrayAction};
@@ -111,6 +112,8 @@ pub struct TremGo {
     towns: Vec<RegionTown>,
     /// P/S 走時表。
     travel: TravelTable,
+    /// ML 震度預估模型；載入失敗時為 `None`，會退回舊版衰減式。
+    ml: Option<MlModel>,
     /// 生效中的強震即時警報。
     board: EewBoard,
     stations: Vec<Station>,
@@ -148,6 +151,13 @@ impl TremGo {
         let names = region_names(&regions);
         let towns = region_towns(&regions);
         let travel = TravelTable::builtin()?;
+        let (ml, notice) = match MlModel::new(towns.len()) {
+            Ok(model) => (Some(model), None),
+            Err(error) => {
+                log::warn!("ML 模型不可用，改用舊版衰減式：{error}");
+                (None, Some(format!("ML 模型載入失敗：{error}")))
+            }
+        };
         if config.behavior.always_on_top {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
@@ -165,6 +175,7 @@ impl TremGo {
             names,
             towns,
             travel,
+            ml,
             board: EewBoard::default(),
             stations: Vec::new(),
             reading: HashMap::new(),
@@ -176,7 +187,7 @@ impl TremGo {
             map_rect: Rect::NOTHING,
             revision: 0,
             fitted: false,
-            notice: None,
+            notice,
             tray_checked: false,
             tray: None,
             window_visible: true,
@@ -242,7 +253,12 @@ impl TremGo {
                 self.revision += 1;
             }
             Event::Eew(list) => {
-                let signals = self.board.apply(&list, clock::now_millis(), &self.towns);
+                let signals = self.board.apply_with_ml(
+                    &list,
+                    clock::now_millis(),
+                    &self.towns,
+                    self.ml.as_ref(),
+                );
                 self.handle_signals(signals);
                 self.revision += 1;
             }

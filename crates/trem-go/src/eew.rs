@@ -12,6 +12,7 @@
 
 use crate::estimate::{expected_intensity, ExpectedIntensity};
 use crate::geo::RegionTown;
+use crate::ml::MlModel;
 use std::collections::HashMap;
 use trem_core::model::Eew;
 
@@ -75,7 +76,13 @@ pub struct ActiveEew {
 }
 
 impl ActiveEew {
-    fn new(eew: &Eew, status: Status, now: u64, towns: &[RegionTown]) -> Self {
+    fn new(
+        eew: &Eew,
+        status: Status,
+        now: u64,
+        towns: &[RegionTown],
+        ml: Option<&MlModel>,
+    ) -> Self {
         Self {
             id: eew.id.clone(),
             serial: eew.serial,
@@ -89,12 +96,19 @@ impl ActiveEew {
             loc: eew.eq.loc.clone(),
             origin_ms: eew.eq.time,
             cancelled_at: (status == Status::Cancel).then_some(now),
-            expected: expected_intensity(eew.eq.lat, eew.eq.lon, eew.eq.mag, eew.eq.depth, towns),
+            expected: compute_expected(eew, towns, ml),
             area: parse_area(&eew.eq.area),
         }
     }
 
-    fn update(&mut self, eew: &Eew, status: Status, now: u64, towns: &[RegionTown]) {
+    fn update(
+        &mut self,
+        eew: &Eew,
+        status: Status,
+        now: u64,
+        towns: &[RegionTown],
+        ml: Option<&MlModel>,
+    ) {
         self.serial = eew.serial;
         self.status = status;
         self.is_final = is_final(eew);
@@ -108,7 +122,7 @@ impl ActiveEew {
         if status == Status::Cancel {
             self.cancelled_at = Some(now);
         }
-        self.expected = expected_intensity(eew.eq.lat, eew.eq.lon, eew.eq.mag, eew.eq.depth, towns);
+        self.expected = compute_expected(eew, towns, ml);
         self.area = parse_area(&eew.eq.area);
     }
 
@@ -120,6 +134,17 @@ impl ActiveEew {
             .or_else(|| self.expected.by_code.get(&code).copied())
             .unwrap_or(0)
     }
+}
+
+/// 優先用 ML 預估；模型失敗時退回舊版衰減式，不讓警報因為 ML 而出不來。
+fn compute_expected(eew: &Eew, towns: &[RegionTown], ml: Option<&MlModel>) -> ExpectedIntensity {
+    if let Some(ml) = ml {
+        match ml.expected_intensity(eew.eq.lat, eew.eq.lon, eew.eq.mag, eew.eq.depth, towns) {
+            Ok(expected) => return expected,
+            Err(error) => log::warn!("ML 預估失敗，改用舊版衰減式：{error}"),
+        }
+    }
+    expected_intensity(eew.eq.lat, eew.eq.lon, eew.eq.mag, eew.eq.depth, towns)
 }
 
 fn is_final(eew: &Eew) -> bool {
@@ -185,6 +210,17 @@ impl EewBoard {
 
     /// 把一份 `eq.eew.v1` 快照套進來，回傳該處理的訊號。
     pub fn apply(&mut self, snapshot: &[Eew], now: u64, towns: &[RegionTown]) -> Vec<Signal> {
+        self.apply_with_ml(snapshot, now, towns, None)
+    }
+
+    /// 同 [`Self::apply`]，但用 ML 模型預估各鄉鎮震度。
+    pub fn apply_with_ml(
+        &mut self,
+        snapshot: &[Eew],
+        now: u64,
+        towns: &[RegionTown],
+        ml: Option<&MlModel>,
+    ) -> Vec<Signal> {
         let mut signals = self.expire(now);
 
         for eew in snapshot {
@@ -209,7 +245,8 @@ impl EewBoard {
                             at: now,
                         },
                     );
-                    self.active.push(ActiveEew::new(eew, status, now, towns));
+                    self.active
+                        .push(ActiveEew::new(eew, status, now, towns, ml));
                     signals.push(Signal::Release {
                         id: eew.id.clone(),
                         status,
@@ -221,8 +258,10 @@ impl EewBoard {
                         seen.at = now;
                     }
                     match self.active.iter_mut().find(|active| active.id == eew.id) {
-                        Some(active) => active.update(eew, status, now, towns),
-                        None => self.active.push(ActiveEew::new(eew, status, now, towns)),
+                        Some(active) => active.update(eew, status, now, towns, ml),
+                        None => self
+                            .active
+                            .push(ActiveEew::new(eew, status, now, towns, ml)),
                     }
                     signals.push(Signal::Update { status });
                 }
@@ -439,5 +478,24 @@ mod tests {
         assert_eq!(active.level_of(100), 2);
         assert_eq!(active.area.get(&970), Some(&4));
         assert!(!active.area.contains_key(&100));
+    }
+
+    #[test]
+    fn uses_ml_expected_intensity_when_available() {
+        let regions = crate::geo::load_regions().expect("region.json 應該能載入");
+        let towns = crate::geo::region_towns(&regions);
+        let ml = MlModel::new(towns.len()).expect("ML 模型應該能載入");
+        let mut board = EewBoard::default();
+        board.apply_with_ml(&[eew("a", 1, 0)], ORIGIN + 5_000, &towns, Some(&ml));
+        let active = &board.active()[0];
+
+        assert_eq!(active.expected.by_code.len(), 367);
+        // 同一場地震，ML 給中正區 1 級、萬榮鄉 3 級、長濱鄉 2 級，
+        // 與舊版衰減式的 2 / 3 / 3 不同，足以證明真的用了模型。
+        assert_eq!(active.level_of(100), 1);
+        assert_eq!(active.level_of(979), 3);
+        assert_eq!(active.level_of(962), 2);
+        // CWA 公布的區域仍然優先。
+        assert_eq!(active.level_of(970), 4);
     }
 }

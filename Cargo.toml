@@ -53,4 +53,6 @@ log = "0.4"
 env_logger = "0.11"
 # Linux 用 ksni（SNI / D-Bus）後端 —— CI 不需要再裝 GTK / appindicator。
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+# 純 Rust ONNX 推理 —— 不需要在 CI 下載 ONNX Runtime 原生程式庫。
+tract-onnx = "0.23.12"
 clap = { version = "4", features = ["derive"] }

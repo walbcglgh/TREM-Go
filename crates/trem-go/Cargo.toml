@@ -28,3 +28,4 @@ auto-launch.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tray-icon.workspace = true
+tract-onnx.workspace = true
