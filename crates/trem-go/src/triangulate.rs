@@ -154,26 +154,31 @@ fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
 }
 
 /// 有號面積（正 = 逆時針）。
-fn signed_area(ring: &[u32], vertices: &[Vec2]) -> f32 {
+///
+/// 用 `f64` 計算 —— 這裡和 [`cross`] 一樣會發生災難性抵銷：座標在 110 上下，
+/// `a.x * b.y - b.x * a.y` 是兩個上萬的數相減，結果可能只有 1e-4。
+/// 連江縣一個 13 點的島用 `f32` 累加出來的 signed area 是**恰好 0.0**
+/// （真值是 -9.5e-5），於是 `signed_area < 0.0` 為假、不 reverse，
+/// 環保持順時針，`is_ear` 一個耳朵都找不到，只能連續硬剪 —— 面積多算 38%。
+fn signed_area(ring: &[u32], vertices: &[Vec2]) -> f64 {
     let n = ring.len();
     if n < 3 {
         return 0.0;
     }
-    let mut sum = 0.0f32;
+    let mut sum = 0.0f64;
     for (i, &current) in ring.iter().enumerate() {
         let a = vertices[current as usize];
         let b = vertices[ring[(i + 1) % n] as usize];
-        sum += a.x * b.y - b.x * a.y;
+        sum += f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
     }
     sum * 0.5
 }
 
 /// 叉積 —— 正值代表 `a → b → c` 是逆時針轉向。
 ///
-/// 用 `f64` 計算。這是整個演算法的幾何判定核心，而平面座標在 110 上下、
-/// 多邊形的邊長只有 1e-3 量級：`f32` 的叉積在這裡相對誤差極大，
-/// 會讓 `is_ear` 把凹角誤判成凸角、剪出重疊的三角形
-/// （連江縣一個 14 點的島用 `f32` 會多算 38% 的面積）。
+/// 用 `f64` 計算。平面座標在 110 上下、多邊形的邊長只有 1e-3 量級，
+/// `f32` 的叉積在這裡相對誤差很大，而 `is_ear` 是靠它的正負判定凸凹的。
+/// 這不是 38% 面積誤差的元凶（那是 [`signed_area`]），但同樣是精度地雷。
 fn cross(a: Vec2, b: Vec2, c: Vec2) -> f64 {
     let (abx, aby) = (
         f64::from(b.x) - f64::from(a.x),
