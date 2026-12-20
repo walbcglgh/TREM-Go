@@ -31,6 +31,8 @@ pub struct AudioConfig {
 pub struct BehaviorConfig {
     /// 第一報時把視窗叫到前面。
     pub focus_window_when_eew: bool,
+    /// 第一報時把地圖移到受影響範圍（舊版 `focusEew`）。
+    pub focus_map_when_eew: bool,
     /// 新預警與更新時 requesting attention（工作列閃爍）。
     pub flash_window_when_eew: bool,
     /// 預警時把視窗置頂。
@@ -66,6 +68,7 @@ impl Default for BehaviorConfig {
     fn default() -> Self {
         Self {
             focus_window_when_eew: true,
+            focus_map_when_eew: true,
             flash_window_when_eew: true,
             always_on_top_when_eew: false,
             always_on_top: false,
@@ -152,6 +155,7 @@ mod tests {
         assert!(config.audio.enabled);
         assert_eq!(config.audio.theme, "trem_default");
         assert!(config.behavior.focus_window_when_eew);
+        assert!(config.behavior.focus_map_when_eew);
         assert!(config.behavior.flash_window_when_eew);
         assert!(!config.behavior.always_on_top_when_eew);
         assert!(!config.behavior.always_on_top);

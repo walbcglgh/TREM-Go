@@ -217,6 +217,35 @@ impl TremGo {
         self.view.fit(self.map.counties.bounds, visible, 16.0);
     }
 
+    /// 第一報時把地圖移到受影響鄉鎮（舊版 `focusEew`）。
+    fn focus_map_on_eew(&mut self, eew: &ActiveEew) {
+        if self.map_rect.width() <= 0.0 || self.map_rect.height() <= 0.0 {
+            return;
+        }
+        let mut min = project(eew.lon, eew.lat);
+        let mut max = min;
+        for district in &self.map.towns.districts {
+            let Some(code) = district.code else {
+                continue;
+            };
+            if eew.level_of(code) == 0 {
+                continue;
+            }
+            min.x = min.x.min(district.bounds.min.x);
+            min.y = min.y.min(district.bounds.min.y);
+            max.x = max.x.max(district.bounds.max.x);
+            max.y = max.y.max(district.bounds.max.y);
+        }
+        let visible = Rect::from_min_max(
+            self.map_rect.min,
+            Pos2::new(
+                (self.map_rect.max.x - SIDE_WIDTH - EDGE * 2.0).max(self.map_rect.min.x + 1.0),
+                self.map_rect.max.y,
+            ),
+        );
+        self.view.fit(Rect::from_min_max(min, max), visible, 32.0);
+    }
+
     /// 把饋送佇列清空。
     fn pump(&mut self) {
         for message in self.feed.drain() {
@@ -330,6 +359,17 @@ impl TremGo {
                             .is_some_and(|eew| eew.id == id && eew.serial == 1);
                     if first && self.config.behavior.focus_window_when_eew {
                         self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    if first && self.config.behavior.focus_map_when_eew {
+                        if let Some(target) = self
+                            .board
+                            .active()
+                            .iter()
+                            .find(|eew| eew.id == id && eew.serial == 1)
+                            .cloned()
+                        {
+                            self.focus_map_on_eew(&target);
+                        }
                     }
                     if self.config.behavior.always_on_top_when_eew {
                         self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
