@@ -62,7 +62,10 @@ pub fn parse(xml: &str) -> Result<ShakeReport, Error> {
             XmlEvent::Start(e) => {
                 let name = e.name().as_ref().to_vec();
                 if name.as_slice() == b"Area" {
-                    level = attr(&e, "level")?.and_then(|code| level_code(&code));
+                    // 只收 1 級以上；0 級沒有意義。
+                    level = attr(&e, "level")?
+                        .and_then(|code| level_code(&code))
+                        .filter(|&level| level >= 1);
                 }
                 stack.push(name);
             }
