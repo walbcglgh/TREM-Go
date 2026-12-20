@@ -105,7 +105,7 @@ pub fn parse(xml: &str) -> Result<ShakeReport, Error> {
 
     let stamp = stamp.ok_or(Error::Missing("EventID"))?;
     let serial = serial.ok_or(Error::Missing("Serial"))?;
-    let id = event_id_to_millis(&stamp).ok_or_else(|| Error::BadEventId(stamp))?;
+    let id = event_id_to_millis(&stamp).ok_or(Error::BadEventId(stamp))?;
 
     Ok(ShakeReport {
         id,

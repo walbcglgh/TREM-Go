@@ -164,7 +164,9 @@ pub struct TownIntensity {
 /// 此端點的 `Content-Type` 標為 JSON，內容其實是 CSV。
 #[derive(Debug, Clone, Deserialize)]
 pub struct StationRecord {
-    pub loc_code: u32,
+    /// 位置代碼；部分測站沒有。
+    #[serde(default)]
+    pub loc_code: Option<u32>,
     /// 7 碼十六進位裝置 ID。
     pub id: String,
     pub lat: f64,
@@ -260,6 +262,17 @@ mod tests {
         assert_eq!(record.id, "125313C");
         assert_eq!(record.code, 962);
         assert_eq!(record.work, 1);
+        assert_eq!(record.loc_code, Some(1));
+    }
+
+    #[test]
+    fn station_loc_code_may_be_empty() {
+        // 實際清單約一成測站的 loc_code 是空的。
+        let raw = r#"{"id":"1A3383C","lat":24.7109,"lon":121.6988,
+            "floor":2,"code":264,"net":4,"time":"2026-03-18","work":0}"#;
+        let record: StationRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(record.loc_code, None);
+        assert_eq!(record.id, "1A3383C");
     }
 
     #[test]
