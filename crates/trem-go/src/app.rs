@@ -279,7 +279,12 @@ impl TremGo {
                 }
                 Err(error) => log::warn!("震度速報解析失敗：{error}"),
             },
-            Event::Report(_) | Event::Info(_) | Event::Ping(_) => {}
+            Event::Report(_) => {
+                if self.config.audio.enabled {
+                    self.audio.play(Clip::Report);
+                }
+            }
+            Event::Info(_) | Event::Ping(_) => {}
             Event::Unknown(_) => {}
             Event::Unsubscribed { topic, reason } => {
                 let topic = topic.as_deref().unwrap_or("未知的 topic");

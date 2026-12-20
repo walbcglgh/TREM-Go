@@ -14,6 +14,7 @@ use std::thread;
 const CWA_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/cwa.wav");
 const UPDATE_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/update.wav");
 const CANCEL_WAV: &[u8] = include_bytes!("../assets/audio/cancel.wav");
+const REPORT_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/report.wav");
 
 /// 可以播放的音效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum Clip {
     Update,
     /// 取消報。
     Cancel,
+    /// 地震報告。
+    Report,
 }
 
 impl Clip {
@@ -32,6 +35,7 @@ impl Clip {
             Self::Cwa => CWA_WAV,
             Self::Update => UPDATE_WAV,
             Self::Cancel => CANCEL_WAV,
+            Self::Report => REPORT_WAV,
         }
     }
 
@@ -86,7 +90,7 @@ mod tests {
 
     #[test]
     fn every_clip_decodes() {
-        for clip in [Clip::Cwa, Clip::Update, Clip::Cancel] {
+        for clip in [Clip::Cwa, Clip::Update, Clip::Cancel, Clip::Report] {
             assert!(
                 Decoder::try_from(Cursor::new(clip.bytes())).is_ok(),
                 "{clip:?} 應該要能解碼"
@@ -99,5 +103,6 @@ mod tests {
         assert_eq!(Clip::Update.volume(), 0.6);
         assert_eq!(Clip::Cwa.volume(), 1.0);
         assert_eq!(Clip::Cancel.volume(), 1.0);
+        assert_eq!(Clip::Report.volume(), 1.0);
     }
 }

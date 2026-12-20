@@ -18,7 +18,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - TREM-Lite EEW 生命週期：只收 CWA、serial 遞增才更新、逾時與取消、多場輪播
 - 地震學運算：P/S 走時表、衰減預估、ML 震度預估、波前圓、S 波影響範圍、震央叉叉
 - 震度速報 XML 解析、地圖著色與右側資訊卡
-- 舊版 Tauri 音效、桌面通知、視窗焦點／置頂／閃爍行為
+- 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
 
 震度速報 XML、地震報告、重播、PiP、自動更新與 CLF 機率顯示仍在 P5 排程中。
@@ -96,7 +96,7 @@ cargo test --workspace
 
 ## 目前限制
 
-- `eq.report.v1` 地震報告與相關音效尚未使用
+- `eq.report.v1` 地震報告的詳細內容與重播尚未使用（已播放舊版 report 音效）
 - `box.json` 偵測框尚未載入
 - RTS 的 PGA／震度音效閾值規則尚未實作
 - P5 的重播、PiP、自動更新與 CLF 機率顯示尚未完成
