@@ -397,7 +397,7 @@ mod tests {
         assert!(triangulate(&[Vec2::ZERO, Vec2::ZERO], &[])
             .triangles
             .is_empty());
-        let collinear = vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0)];
+        let collinear = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0)];
         // 共線的三個點面積為 0，不該 panic。
         assert!(area(&triangulate(&collinear, &[])).abs() < 1e-3);
     }

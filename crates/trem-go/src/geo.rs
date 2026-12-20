@@ -41,12 +41,12 @@ impl MapView {
     }
 
     /// 平面座標 → 螢幕座標。
-    pub fn to_screen(&self, plane: Vec2, rect: Rect) -> Pos2 {
+    pub fn to_screen(self, plane: Vec2, rect: Rect) -> Pos2 {
         rect.center() + (plane - self.center) * self.zoom
     }
 
     /// 螢幕座標 → 平面座標。
-    pub fn to_plane(&self, pos: Pos2, rect: Rect) -> Vec2 {
+    pub fn to_plane(self, pos: Pos2, rect: Rect) -> Vec2 {
         self.center + (pos - rect.center()) / self.zoom
     }
 
