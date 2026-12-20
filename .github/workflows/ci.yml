@@ -36,3 +36,29 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  smoke:
+    name: smoke (live API)
+    runs-on: ubuntu-latest
+    # 依賴外部服務，失敗不擋住其他檢查。
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p trem-cli
+
+      - name: 對真實 API 收 5 個事件
+        run: timeout 150 ./target/release/trem-cli stream --limit 5
+
+      - name: 抓測站清單
+        run: ./target/release/trem-cli stations
+
+      - name: 抓報告清單
+        run: ./target/release/trem-cli reports --limit 3

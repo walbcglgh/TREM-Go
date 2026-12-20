@@ -16,5 +16,6 @@ base64.workspace = true
 bytes.workspace = true
 csv.workspace = true
 futures-util.workspace = true
+quick-xml.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

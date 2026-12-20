@@ -6,14 +6,16 @@
 use clap::{Parser, Subcommand};
 use std::error::Error;
 use std::time::Duration;
-use trem_core::client::{Event, Mode, StreamClient};
-use trem_core::endpoint::{HostPool, CORE_STATIC_HOSTS, LB_HOSTS};
+use trem_core::client::{Event, Mode};
+use trem_core::endpoint::{HostPool, CORE_HOSTS, CORE_STATIC_HOSTS};
 use trem_core::intensity::{level_from_float, level_from_pga_pgv, level_name};
+use trem_core::live::{LiveEvent, LiveStream};
+use trem_core::report;
 use trem_core::sse::LIVE_TOPICS;
 use trem_core::station::parse_stations;
 
-/// 斷線後等這麼久再重連（伺服器建議的 `retry: 3000`）。
-const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+/// 資料 API 的請求逾時 —— 官方建議每個請求都設逾時。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "trem-cli", version, about = "TREM-Go headless CLI")]
@@ -37,6 +39,12 @@ enum Command {
     },
     /// 下載並列出 TREM 測站清單。
     Stations,
+    /// 列出最近的地震報告。
+    Reports {
+        /// 要抓幾筆。
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+    },
 }
 
 #[tokio::main]
@@ -46,6 +54,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Info => info(),
         Command::Stream { mode, limit } => stream(&mode, limit).await?,
         Command::Stations => stations().await?,
+        Command::Reports { limit } => reports(limit).await?,
     }
     Ok(())
 }
@@ -65,46 +74,44 @@ async fn stream(mode: &str, limit: usize) -> Result<(), Box<dyn Error>> {
         "sleep" => Mode::Sleep,
         _ => Mode::Live,
     };
-    let client = StreamClient::new()?;
-    let mut pool = HostPool::new(&LB_HOSTS);
+    let mut live = LiveStream::new(LIVE_TOPICS.to_vec(), mode)?;
     let mut seen = 0usize;
 
     loop {
-        let host = pool.current();
-        println!("[stream] 連線 {host}（mode={}）", mode.as_str());
-
-        match client.connect(host, &LIVE_TOPICS, mode).await {
-            Ok(mut stream) => loop {
-                match stream.next_event().await {
-                    Ok(event) => {
-                        print_event(&event);
-                        seen += 1;
-                        if limit != 0 && seen >= limit {
-                            return Ok(());
-                        }
-                    }
-                    Err(error) => {
-                        println!("[stream] {error}");
-                        break;
-                    }
+        match live.next().await {
+            LiveEvent::Event(event) => {
+                print_event(&event);
+                seen += 1;
+                if limit != 0 && seen >= limit {
+                    return Ok(());
                 }
-            },
-            Err(error) => {
-                println!("[stream] 連線失敗：{error}");
-                pool.advance();
+            }
+            LiveEvent::Connected { host, mode } => {
+                println!("[live] 已連線 {host}（mode={}）", mode.as_str());
+            }
+            LiveEvent::Reconnecting {
+                reason,
+                delay,
+                host,
+            } => {
+                println!("[live] {reason}；{:.1} 秒後重連 {host}", delay.as_secs_f64());
+                tokio::time::sleep(delay).await;
             }
         }
-
-        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
 async fn stations() -> Result<(), Box<dyn Error>> {
+    let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
     let mut pool = HostPool::new(&CORE_STATIC_HOSTS);
     let host = pool.current();
-    let url = format!("{host}/resource/station");
-
-    let body = reqwest::get(&url).await?.error_for_status()?.text().await?;
+    let body = http
+        .get(format!("{host}/resource/station"))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
     let records = parse_stations(&body)?;
 
     println!("{} 個測站（{host}）", records.len());
@@ -112,6 +119,26 @@ async fn stations() -> Result<(), Box<dyn Error>> {
         println!(
             "  {} ({:.4}, {:.4}) 鄉鎮代碼 {} 運作={}",
             record.id, record.lat, record.lon, record.code, record.work
+        );
+    }
+    Ok(())
+}
+
+async fn reports(limit: u32) -> Result<(), Box<dyn Error>> {
+    let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
+    let mut pool = HostPool::new(&CORE_HOSTS);
+    let host = pool.current();
+    let list = report::fetch_list(&http, host, limit).await?;
+
+    println!("{} 筆報告（{host}）", list.len());
+    for item in &list {
+        let intensity = item
+            .int
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        println!(
+            "  {} M{:.1} 深度 {:.1}km 最大震度 {} — {}",
+            item.id, item.mag, item.depth, intensity, item.loc
         );
     }
     Ok(())

@@ -3,7 +3,7 @@
 //! 欄位名稱與 ExpTech API 的實際回應一致（2026-12 實測）。
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// `trem.rts.v1` 的原始 frame。
 ///
@@ -124,6 +124,41 @@ pub struct ReportMessage {
     pub data: serde_json::Value,
 }
 
+/// 一筆完整的地震報告（`GET /api/v2/eq/report/{id}`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Report {
+    pub id: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth: f64,
+    pub loc: String,
+    pub mag: f64,
+    /// 發震時間（毫秒）。
+    pub time: u64,
+    /// TREM 最大震度。
+    #[serde(default)]
+    pub trem: Option<u8>,
+    /// 各縣市的最大震度與鄉鎮明細。
+    #[serde(default)]
+    pub list: BTreeMap<String, CityIntensity>,
+}
+
+/// 一個縣市的最大震度。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CityIntensity {
+    pub int: u8,
+    #[serde(default)]
+    pub town: BTreeMap<String, TownIntensity>,
+}
+
+/// 一個鄉鎮的震度與位置。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TownIntensity {
+    pub lat: f64,
+    pub lon: f64,
+    pub int: u8,
+}
+
 /// `static.core.exptech.dev/resource/station` 的一列。
 ///
 /// 此端點的 `Content-Type` 標為 JSON，內容其實是 CSV。
@@ -225,5 +260,23 @@ mod tests {
         assert_eq!(record.id, "125313C");
         assert_eq!(record.code, 962);
         assert_eq!(record.work, 1);
+    }
+
+    #[test]
+    fn parses_full_report() {
+        let raw = r#"{"depth":10.1,"id":"115000-2026-1220-164421","lat":24.86,
+            "list":{"宜蘭縣":{"int":1,"town":{"頭城":{"lat":24.85,"lon":121.83,"int":1}}},
+                    "新北市":{"int":2,"town":{"三貂角":{"lat":25.01,"lon":122.0,"int":2}}}},
+            "loc":"宜蘭縣政府東北東方  29.9  公里 (位於臺灣東部海域)",
+            "lon":122.02,"mag":3.7,"time":1797756261000,"trem":0}"#;
+        let report: Report = serde_json::from_str(raw).unwrap();
+        assert_eq!(report.id, "115000-2026-1220-164421");
+        assert_eq!(report.mag, 3.7);
+        assert_eq!(report.trem, Some(0));
+        assert_eq!(report.list.len(), 2);
+        assert_eq!(report.list["宜蘭縣"].int, 1);
+        let sandiaojiao = &report.list["新北市"].town["三貂角"];
+        assert_eq!(sandiaojiao.int, 2);
+        assert_eq!(sandiaojiao.lon, 122.0);
     }
 }

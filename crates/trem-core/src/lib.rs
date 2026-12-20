@@ -9,6 +9,9 @@
 pub mod client;
 pub mod endpoint;
 pub mod intensity;
+pub mod live;
 pub mod model;
+pub mod report;
+pub mod shake;
 pub mod sse;
 pub mod station;
