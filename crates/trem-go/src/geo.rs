@@ -86,9 +86,28 @@ pub struct FeatureCollection {
 /// 一個 feature。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Feature {
+    /// GeoJSON 的 feature id。
+    ///
+    /// `tw_town.json` 是鄉鎮代碼字串（其中一個是 `"undefined"`），
+    /// `box.json` 是偵測框編號字串。
+    #[serde(default)]
+    pub id: Option<serde_json::Value>,
     #[serde(default)]
     pub properties: Option<Properties>,
     pub geometry: Geometry,
+}
+
+impl Feature {
+    /// feature id 當成整數（`"961"` 或 `961`），不是數字就回傳 `None`。
+    pub fn id_u32(&self) -> Option<u32> {
+        match self.id.as_ref()? {
+            serde_json::Value::String(text) => text.parse().ok(),
+            serde_json::Value::Number(number) => {
+                number.as_u64().and_then(|value| u32::try_from(value).ok())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// feature 的屬性 —— 只取我們用得到的欄位。

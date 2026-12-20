@@ -5,10 +5,13 @@
 //! 這裡用 egui 的 `CentralPanel` 畫地圖、`Area` 疊浮動層，重現同一個版面。
 
 use crate::clock;
+use crate::eew::{EewBoard, Signal, Status};
 use crate::feed::{Feed, FeedMessage};
-use crate::geo::{project, region_names, MapView};
-use crate::map::{Map, TOWN_ZOOM_THRESHOLD};
+use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
+use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
 use crate::theme;
+use crate::travel::TravelTable;
+use crate::wavefront;
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, ScrollArea,
     Sense, Stroke, Ui, Vec2,
@@ -76,6 +79,12 @@ pub struct TremGo {
     feed: Feed,
     /// 鄉鎮代碼 →（縣市, 鄉鎮）。
     names: HashMap<u32, (String, String)>,
+    /// 攤平的鄉鎮清單 —— 地震學計算用。
+    towns: Vec<RegionTown>,
+    /// P/S 走時表。
+    travel: TravelTable,
+    /// 生效中的強震即時警報。
+    board: EewBoard,
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
@@ -103,6 +112,8 @@ impl TremGo {
         let map = Map::load()?;
         let regions = crate::geo::load_regions()?;
         let names = region_names(&regions);
+        let towns = region_towns(&regions);
+        let travel = TravelTable::builtin()?;
 
         let wake = ctx.clone();
         let feed = Feed::spawn(move || wake.request_repaint());
@@ -112,6 +123,9 @@ impl TremGo {
             view: MapView::taiwan(),
             feed,
             names,
+            towns,
+            travel,
+            board: EewBoard::default(),
             stations: Vec::new(),
             reading: HashMap::new(),
             reports: Vec::new(),
@@ -184,9 +198,14 @@ impl TremGo {
                 self.reading = frame.stations;
                 self.revision += 1;
             }
-            // 震度速報與 EEW 留到警報階段（P3）才接上。
-            Event::IntensityXml(_) | Event::Eew(_) => {}
-            Event::Report(_) | Event::Info(_) | Event::Ping(_) | Event::Unknown(_) => {}
+            Event::Eew(list) => {
+                let signals = self.board.apply(&list, clock::now_millis(), &self.towns);
+                self.handle_signals(signals);
+                self.revision += 1;
+            }
+            // 震度速報留到後面的階段才接上。
+            Event::IntensityXml(_) | Event::Report(_) | Event::Info(_) | Event::Ping(_) => {}
+            Event::Unknown(_) => {}
             Event::Unsubscribed { topic, reason } => {
                 let topic = topic.as_deref().unwrap_or("未知的 topic");
                 self.notice = Some(format!("訂閱 {topic} 被拒：{reason}"));
@@ -198,6 +217,15 @@ impl TremGo {
         }
     }
 
+    /// 處理預警生命週期的訊號 —— 音效、通知與視窗行為在 P3-4 接上。
+    fn handle_signals(&mut self, signals: Vec<Signal>) {
+        if signals.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        let _ = signals;
+    }
+
     /// 測站的震度級數（沒有讀數回傳 `None`）。
     fn station_level(&self, id: &str) -> Option<u8> {
         self.reading.get(id).map(|raw| level_from_float(raw.i))
@@ -207,8 +235,27 @@ impl TremGo {
         vec![theme::SURFACE_VARIANT; self.map.counties.districts.len()]
     }
 
-    fn town_colors(&self) -> Vec<Color32> {
-        vec![theme::SURFACE_VARIANT; self.map.towns.districts.len()]
+    /// 鄉鎮的填色與邊框色 —— 有 EEW 時依預估震度上色，CWA 公布的區域加白框。
+    fn town_style(&self) -> (Vec<Color32>, Option<Vec<Color32>>) {
+        let count = self.map.towns.districts.len();
+        let Some(eew) = self.board.current(clock::now_millis()) else {
+            return (vec![theme::SURFACE_VARIANT; count], None);
+        };
+        let mut colors = vec![theme::SURFACE_VARIANT; count];
+        let mut strokes = vec![theme::TOWN_OUTLINE; count];
+        for (index, district) in self.map.towns.districts.iter().enumerate() {
+            let Some(code) = district.code else {
+                continue;
+            };
+            let level = eew.level_of(code);
+            if level > 0 {
+                colors[index] = theme::INTENSITY[level as usize];
+            }
+            if eew.area.contains_key(&code) {
+                strokes[index] = theme::TEXT;
+            }
+        }
+        (colors, Some(strokes))
     }
 
     // ---- 版面 ------------------------------------------------------------
@@ -227,18 +274,52 @@ impl TremGo {
 
         self.handle_map_input(ui, &response, rect);
 
-        let county_colors = self.county_colors();
-        let town_colors = self.town_colors();
-        self.map.paint(
-            &painter,
-            self.view,
-            rect,
-            self.revision,
-            &county_colors,
-            &town_colors,
-        );
+        // S 波的漸層填在底圖之下 —— 陸地會被鄉鎮的預估震度蓋住，海面上才看得到。
+        self.paint_wave_fills(&painter, rect);
 
+        let county_colors = self.county_colors();
+        let (town_colors, town_strokes) = self.town_style();
+        let eew_active = !self.board.active().is_empty();
+        let style = MapStyle {
+            county_colors: &county_colors,
+            town_colors: &town_colors,
+            town_strokes: town_strokes.as_deref(),
+            hide_counties: eew_active,
+            force_towns: eew_active,
+        };
+        self.map
+            .paint(&painter, self.view, rect, self.revision, &style);
+
+        self.paint_waves(&painter, rect);
         self.paint_stations(&painter, rect);
+    }
+
+    /// S 波的徑向漸層（底圖之前）。
+    fn paint_wave_fills(&self, painter: &egui::Painter, rect: Rect) {
+        let now = clock::now_millis();
+        for eew in self.board.active() {
+            let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
+            wavefront::paint_s_fill(painter, eew, &wave, self.view, rect);
+        }
+    }
+
+    /// P/S 波前圓與震央叉叉（底圖之後）。
+    fn paint_waves(&self, painter: &egui::Painter, rect: Rect) {
+        let now = clock::now_millis();
+        // 舊版的叉叉每 500 毫秒閃一次。
+        let blink = (now / 500) % 2 == 0;
+        for eew in self.board.active() {
+            let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
+            wavefront::paint_rings(painter, eew, &wave, self.view, rect);
+            // 取消的預警不閃，固定顯示。
+            wavefront::paint_cross(
+                painter,
+                eew,
+                self.view,
+                rect,
+                blink || eew.status == Status::Cancel,
+            );
+        }
     }
 
     /// 拖曳平移、滾輪縮放、點選測站。
@@ -296,9 +377,38 @@ impl TremGo {
     fn paint_stations(&self, painter: &egui::Painter, rect: Rect) {
         let radius = (STATION_RADIUS * (self.view.zoom / 190.0).sqrt()).clamp(3.0, 9.0);
         let cull = rect.expand(radius * 4.0);
+        let eew_active = !self.board.active().is_empty();
         for (index, station) in self.stations.iter().enumerate() {
             let center = self.view.to_screen(station.plane, rect);
             if !cull.contains(center) {
+                continue;
+            }
+
+            let raw = self.reading.get(&station.id);
+            let alerting = raw.is_some_and(|reading| reading.is_alert());
+            // EEW 時只留觸發中的測站（舊版 MapRtsMarker 的 hide-non-alert）。
+            if eew_active && !alerting {
+                continue;
+            }
+            if alerting {
+                // 觸發中的測站：16px 圓點、2px 白框、震度文字（舊版 RtsMarker）。
+                let level = raw.map(|reading| level_from_float(reading.i)).unwrap_or(0);
+                let fill = if level > 0 {
+                    theme::INTENSITY[level as usize]
+                } else {
+                    theme::SURFACE
+                };
+                painter.circle_filled(center, 8.0, fill);
+                painter.circle_stroke(center, 8.0, Stroke::new(2.0, theme::TEXT));
+                if level > 0 {
+                    painter.text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        theme::intensity_label(level),
+                        theme::bold(13.0),
+                        theme::intensity_text_color(level),
+                    );
+                }
                 continue;
             }
 
@@ -540,9 +650,17 @@ impl TremGo {
 impl eframe::App for TremGo {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump();
-        // 時鐘每秒更新一次。
+        let signals = self.board.expire(clock::now_millis());
+        self.handle_signals(signals);
+
+        // 有預警時波前圓與閃爍需要 100 毫秒的節奏，平常每秒更新時鐘就夠。
+        let interval = if self.board.active().is_empty() {
+            1000
+        } else {
+            100
+        };
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+            .request_repaint_after(std::time::Duration::from_millis(interval));
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.map_panel(ui));
 

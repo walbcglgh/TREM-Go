@@ -83,7 +83,8 @@ pub fn expected_intensity(
     let mut max = 0u8;
     for town in towns {
         let (surface, distance) = epicenter_distance(lat, lon, town.lat, town.lon, depth);
-        let level = level_from_float(intensity_float(surface, distance, mag, depth, town.site));
+        let level =
+            level_from_float(intensity_float(surface, distance, mag, depth, town.site) as f32);
         if level > max {
             max = level;
         }
@@ -93,6 +94,7 @@ pub fn expected_intensity(
 }
 
 /// P/S 波走時（秒）—— 兩層速度模型（舊版 `speedModel`）。
+#[allow(dead_code)] // 所在地預估卡（P3-4）會用到
 pub fn speed_model(depth: f64, distance: f64) -> (f64, f64) {
     // 距離為零時兩層模型的幾何會除以零，夾一個極小值避免 NaN。
     let distance = distance.max(0.001);
@@ -136,6 +138,7 @@ fn travel_time(depth: f64, distance: f64, g0: f64, g: f64) -> f64 {
 ///
 /// 正值是還有幾秒抵達；`<= 0` 代表已經到了（舊版 `Math.floor` 之後
 /// `> 0 ? 秒數 : "抵達"`）。
+#[allow(dead_code)] // 所在地預估卡（P3-4）會用到
 pub fn local_countdown(distance: f64, depth: f64, origin_ms: u64, now_ms: u64) -> (i64, i64) {
     let (p, s) = speed_model(depth, distance);
     let elapsed = (now_ms as f64 - origin_ms as f64) / 1000.0;
@@ -180,7 +183,7 @@ mod tests {
         assert!((distance - 127.862_1).abs() < 1e-3, "震源距離 {distance}");
         let i = intensity_float(surface, distance, 5.2, 10.0, 1.944);
         assert!((i - 1.869_0).abs() < 1e-3, "連續震度 {i}");
-        assert_eq!(level_from_float(i), 2);
+        assert_eq!(level_from_float(i as f32), 2);
 
         // 花蓮市：地表 9.1511、震源 13.5552 公里，場址 1.433 → 4.0315（4 級）。
         let (surface, distance) =
@@ -189,7 +192,7 @@ mod tests {
         assert!((distance - 13.555_2).abs() < 1e-3, "震源距離 {distance}");
         let i = intensity_float(surface, distance, 5.2, 10.0, 1.433);
         assert!((i - 4.031_5).abs() < 1e-3, "連續震度 {i}");
-        assert_eq!(level_from_float(i), 4, "花蓮市連續震度 {i}");
+        assert_eq!(level_from_float(i as f32), 4, "花蓮市連續震度 {i}");
     }
 
     #[test]

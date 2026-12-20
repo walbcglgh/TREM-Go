@@ -26,6 +26,8 @@ pub const FAINT: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 pub const BORDER: Color32 = Color32::from_rgb(0x6e, 0x6e, 0x6e);
 /// 鄉鎮邊界線（比縣市淡）。
 pub const BORDER_TOWN: Color32 = Color32::from_rgb(0x52, 0x52, 0x52);
+/// EEW 時的鄉鎮邊框色（舊版 `fill-outline-color` 的 `#8691a4`）。
+pub const TOWN_OUTLINE: Color32 = Color32::from_rgb(0x86, 0x91, 0xa4);
 
 /// 警報紅 —— EEW 卡片外框與波前圓。
 pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
@@ -35,6 +37,13 @@ pub const STATION: Color32 = Color32::from_rgb(0x00, 0x2b, 0xff);
 pub const STATION_OFF: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x6b);
 /// 選中測站的光環。
 pub const STATION_RING: Color32 = Color32::from_rgb(0x8f, 0xd3, 0xff);
+
+/// P 波波前圓（舊版 `#6bf`）。
+pub const WAVE_P: Color32 = Color32::from_rgb(0x66, 0xbb, 0xff);
+/// S 波波前圓 —— 注意報（舊版 `#ffa500`）。
+pub const WAVE_S_WARN: Color32 = Color32::from_rgb(0xff, 0xa5, 0x00);
+/// S 波波前圓 —— 警報，也是震央叉叉的顏色（舊版 `#f22`）。
+pub const WAVE_S_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
 
 /// 震度 10 級色票，索引即級數（0–9）。
 ///

@@ -21,13 +21,17 @@ pub fn format_millis(millis: u64) -> String {
     )
 }
 
-/// 現在的臺灣時間，格式同 [`format_millis`]。
-pub fn now() -> String {
-    let millis = std::time::SystemTime::now()
+/// 現在的 Unix 時間（毫秒）。
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    format_millis(millis)
+        .unwrap_or(0)
+}
+
+/// 現在的臺灣時間，格式同 [`format_millis`]。
+pub fn now() -> String {
+    format_millis(now_millis())
 }
 
 /// epoch 天數 →（年, 月, 日）。

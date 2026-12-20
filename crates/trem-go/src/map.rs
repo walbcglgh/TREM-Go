@@ -38,6 +38,8 @@ pub struct Polygon {
 #[derive(Debug, Clone)]
 pub struct District {
     pub name: String,
+    /// 鄉鎮代碼（`tw_town.json` 的 feature id）；縣市層與沒有 id 的鄉鎮是 `None`。
+    pub code: Option<u32>,
     pub polygons: Vec<Polygon>,
     pub bounds: Rect,
 }
@@ -80,6 +82,7 @@ impl Layer {
                     .collect();
                 District {
                     name: name_of(feature),
+                    code: feature.id_u32(),
                     bounds: bounds_of(polygons.iter().map(|p| p.bounds)),
                     polygons,
                 }
@@ -106,6 +109,7 @@ impl Layer {
             .geometries
             .into_iter()
             .map(|geometry| Feature {
+                id: None,
                 properties: None,
                 geometry,
             })
@@ -174,12 +178,28 @@ fn bounds_of(rects: impl Iterator<Item = Rect>) -> Rect {
     Rect::from_min_max(pos2(min.x, min.y), pos2(max.x, max.y))
 }
 
+/// 底圖的著色方式。
+pub struct MapStyle<'a> {
+    /// 各縣市的填色（長度需等於縣市數）。
+    pub county_colors: &'a [Color32],
+    /// 各鄉鎮的填色（長度需等於鄉鎮數）。
+    pub town_colors: &'a [Color32],
+    /// 各鄉鎮的邊框色；`None` 用預設的 [`theme::BORDER_TOWN`]。
+    pub town_strokes: Option<&'a [Color32]>,
+    /// 隱藏縣市層（EEW 時改顯示鄉鎮層）。
+    pub hide_counties: bool,
+    /// 不論縮放都顯示鄉鎮層。
+    pub force_towns: bool,
+}
+
 /// 底圖快取的鍵 —— 視窗、畫面範圍或著色變了才重算。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CacheKey {
     view: MapView,
     rect: Rect,
     revision: u64,
+    hide_counties: bool,
+    force_towns: bool,
 }
 
 /// 整張底圖。
@@ -234,7 +254,6 @@ impl Map {
 
     /// 畫底圖。
     ///
-    /// `county_colors` 與 `town_colors` 是各行政區的填色（長度需等於行政區數）；
     /// `revision` 只要在著色改變時遞增即可，底圖會據此判斷要不要重算。
     pub fn paint(
         &mut self,
@@ -242,13 +261,14 @@ impl Map {
         view: MapView,
         rect: Rect,
         revision: u64,
-        county_colors: &[Color32],
-        town_colors: &[Color32],
+        style: &MapStyle<'_>,
     ) {
         let key = CacheKey {
             view,
             rect,
             revision,
+            hide_counties: style.hide_counties,
+            force_towns: style.force_towns,
         };
         if self.key != Some(key) {
             self.shapes.clear();
@@ -261,23 +281,28 @@ impl Map {
                 &neighbor_colors,
                 // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
                 Stroke::NONE,
+                None,
             );
-            push_layer(
-                &self.counties,
-                &mut self.shapes,
-                view,
-                rect,
-                county_colors,
-                Stroke::new(1.0, theme::BORDER),
-            );
-            if view.zoom >= TOWN_ZOOM_THRESHOLD {
+            if !style.hide_counties {
+                push_layer(
+                    &self.counties,
+                    &mut self.shapes,
+                    view,
+                    rect,
+                    style.county_colors,
+                    Stroke::new(1.0, theme::BORDER),
+                    None,
+                );
+            }
+            if style.force_towns || view.zoom >= TOWN_ZOOM_THRESHOLD {
                 push_layer(
                     &self.towns,
                     &mut self.shapes,
                     view,
                     rect,
-                    town_colors,
+                    style.town_colors,
                     Stroke::new(1.0, theme::BORDER_TOWN),
+                    style.town_strokes,
                 );
             }
             self.key = Some(key);
@@ -327,9 +352,15 @@ fn push_layer(
     rect: Rect,
     colors: &[Color32],
     stroke: Stroke,
+    stroke_colors: Option<&[Color32]>,
 ) {
     for (index, district) in layer.districts.iter().enumerate() {
         let color = colors.get(index).copied().unwrap_or(theme::SURFACE_VARIANT);
+        // 每區不同的邊框色（EEW 時 CWA 公布的區域用白框）。
+        let stroke = match stroke_colors {
+            Some(list) => Stroke::new(1.0, list.get(index).copied().unwrap_or(theme::BORDER_TOWN)),
+            None => stroke,
+        };
         for polygon in &district.polygons {
             let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
             let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
@@ -670,5 +701,29 @@ mod tests {
                 "缺少 {name}"
             );
         }
+    }
+
+    #[test]
+    fn towns_carry_their_codes() {
+        let map = Map::load().expect("底圖應該能載入");
+        let with_code = map
+            .towns
+            .districts
+            .iter()
+            .filter(|district| district.code.is_some())
+            .count();
+        assert_eq!(
+            with_code, 367,
+            "368 個鄉鎮中 367 個有代碼（新竹市北區的 id 是 undefined）"
+        );
+        let hualien = map
+            .towns
+            .districts
+            .iter()
+            .find(|district| district.name == "花蓮市")
+            .expect("應該有花蓮市");
+        assert_eq!(hualien.code, Some(970), "花蓮市的鄉鎮代碼是 970");
+        // 縣市層沒有 id。
+        assert!(map.counties.districts.iter().all(|d| d.code.is_none()));
     }
 }

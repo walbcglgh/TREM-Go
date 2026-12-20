@@ -7,6 +7,7 @@
 
 mod app;
 mod clock;
+mod eew;
 mod estimate;
 mod feed;
 mod geo;
@@ -14,6 +15,7 @@ mod map;
 mod theme;
 mod travel;
 mod triangulate;
+mod wavefront;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
