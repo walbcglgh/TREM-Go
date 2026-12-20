@@ -368,14 +368,59 @@ mod tests {
     /// 累加用 `f64` —— 座標在 110 上下，`f32` 只有 7 位有效數字，
     /// 叉積 `a.x * b.y - b.x * a.y` 會互相抵銷到只剩垃圾：
     /// 連江縣一個小島用 `f32` 算會得到 0.000244，實際是 0.0001905（差 28%）。
+    ///
+    /// 環裡可能會有「出去又折返」的退化線段（`a → b → a`）——
+    /// 舊版地圖資料裡有 67 個環這樣。shoelace 會把往返的部分抵銷掉，
+    /// 所以要先清掉再算，才是真的環面積。
     fn ring_area(ring: &[Vec2]) -> f64 {
-        let n = ring.len();
+        let cleaned = drop_spikes(ring);
+        let n = cleaned.len();
+        if n < 3 {
+            return 0.0;
+        }
         let mut sum = 0.0f64;
-        for (i, &a) in ring.iter().enumerate() {
-            let b = ring[(i + 1) % n];
+        for (i, &a) in cleaned.iter().enumerate() {
+            let b = cleaned[(i + 1) % n];
             sum += f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
         }
         sum.abs() * 0.5
+    }
+
+    /// 去掉 `a → b → a` 這種往返的退化線段。
+    ///
+    /// 與 [`crate::triangulate::push_ring`] 的清理邏輯一致 —— `polygon.rings`
+    /// 存的是未清理的原始環，所以測試這邊要自己清。
+    fn drop_spikes(ring: &[Vec2]) -> Vec<Vec2> {
+        let mut out: Vec<Vec2> = ring.to_vec();
+        loop {
+            let n = out.len();
+            if n < 3 {
+                return out;
+            }
+            let mut removed = false;
+            for i in 0..n {
+                let a = out[i];
+                let b = out[(i + 1) % n];
+                let c = out[(i + 2) % n];
+                if a == c && a != b {
+                    // 由大到小移除，避免環狀索引下第二次 remove 越界。
+                    let first = (i + 1) % n;
+                    let second = (i + 2) % n;
+                    let (hi, lo) = if first > second {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    out.remove(hi);
+                    out.remove(lo);
+                    removed = true;
+                    break;
+                }
+            }
+            if !removed {
+                return out;
+            }
+        }
     }
 
     fn mesh_area(polygon: &Polygon) -> f64 {

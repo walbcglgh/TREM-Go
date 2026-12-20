@@ -85,7 +85,15 @@ pub fn triangulate(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Triangulation {
     }
 }
 
-/// 把環的點放進 `vertices`，索引放進 `out`，並去掉重複的相鄰點與首尾重複點。
+/// 把環的點放進 `vertices`，索引放進 `out`，並清掉三種退化的點：
+///
+/// - 相鄰重複點（`a → a`）
+/// - 首尾重複點（GeoJSON 的環會用同一個點收尾）
+/// - 往返線段（`a → b → a`）
+///
+/// 往返線段是舊版地圖資料的瑕疵 —— `tw_county.json` 裡有 67 個環這樣，
+/// 連江縣一個島甚至有 `a → b → a → b` 的鋸齒。留著它們會讓 ear clipping
+/// 剪出重疊的三角形（面積比實際多 15%）。
 fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
     for point in ring {
         if out
@@ -97,10 +105,9 @@ fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
         out.push(vertices.len() as u32);
         vertices.push(*point);
     }
-    // GeoJSON 的環首尾會重複同一個點，去掉。
-    //
-    // `out` 的索引是照著 `vertices` 的尾端依序推入的，所以兩邊一起 pop
-    // 才不會留下沒有任何三角形引用的孤兒頂點。
+
+    // 首尾重複點：`out` 的索引是照 `vertices` 的尾端依序推入的，
+    // 所以兩邊一起 pop 才不會留下沒有任何三角形引用的孤兒頂點。
     while out.len() > 1 {
         let first = vertices[out[0] as usize];
         let last = vertices[out[out.len() - 1] as usize];
@@ -109,6 +116,40 @@ fn push_ring(ring: &[Vec2], vertices: &mut Vec<Vec2>, out: &mut Vec<u32>) {
         }
         out.pop();
         vertices.pop();
+    }
+
+    // 往返線段 `a → b → a`：去掉 b 與重複的 a。鋸齒（`a → b → a → b`）
+    // 會在下一輪被收斂成 `a → b`。
+    loop {
+        let n = out.len();
+        if n < 3 {
+            break;
+        }
+        let mut removed = false;
+        for i in 0..n {
+            let a = vertices[out[i] as usize];
+            let b = vertices[out[(i + 1) % n] as usize];
+            let c = vertices[out[(i + 2) % n] as usize];
+            if a == c && a != b {
+                // 兩個位置都要移除。環狀索引下 `(i+1) % n` 可能等於 `n-1`，
+                // 移除後長度變成 `n-1`，第二次 remove 同一個索引就會越界。
+                // 所以先算出兩個索引，由大到小移除。
+                let first = (i + 1) % n;
+                let second = (i + 2) % n;
+                let (hi, lo) = if first > second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                out.remove(hi);
+                out.remove(lo);
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            break;
+        }
     }
 }
 
