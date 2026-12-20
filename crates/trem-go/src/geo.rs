@@ -125,16 +125,41 @@ impl Geometry {
 }
 
 /// `region.json` 的一個鄉鎮。
-///
-/// 目前只用到代碼；經緯度與場址放大係數（`site`）留到 ML 震度預估階段再補。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Region {
     /// 鄉鎮代碼。
     pub code: u32,
+    /// 代表點緯度。
+    pub lat: f64,
+    /// 代表點經度。
+    pub lon: f64,
+    /// 場址放大係數 —— 離島 10 個鄉鎮沒有這個欄位，沿用舊版的預設值。
+    #[serde(default = "default_site")]
+    pub site: f64,
 }
+
+fn default_site() -> f64 {
+    DEFAULT_SITE
+}
+
+/// 沒有場址係數的鄉鎮沿用的預設值 —— Tauri 舊版 `calculateIntensity` 的預設參數。
+pub const DEFAULT_SITE: f64 = 1.751;
 
 /// `region.json` —— `{縣市: {鄉鎮: Region}}`。
 pub type Regions = HashMap<String, HashMap<String, Region>>;
+
+/// 攤平後的鄉鎮資料 —— 地震學計算用。
+#[derive(Debug, Clone)]
+pub struct RegionTown {
+    /// 鄉鎮代碼。
+    pub code: u32,
+    /// 代表點緯度。
+    pub lat: f64,
+    /// 代表點經度。
+    pub lon: f64,
+    /// 場址放大係數。
+    pub site: f64,
+}
 
 /// 內建的鄉鎮對照表。
 pub const REGION_JSON: &str = include_str!("../assets/map/region.json");
@@ -155,6 +180,22 @@ pub fn region_names(regions: &Regions) -> HashMap<u32, (String, String)> {
         }
     }
     names
+}
+
+/// 把 [`Regions`] 攤平成串列（含座標與場址係數）。
+pub fn region_towns(regions: &Regions) -> Vec<RegionTown> {
+    let mut towns = Vec::new();
+    for list in regions.values() {
+        for region in list.values() {
+            towns.push(RegionTown {
+                code: region.code,
+                lat: region.lat,
+                lon: region.lon,
+                site: region.site,
+            });
+        }
+    }
+    towns
 }
 
 #[cfg(test)]
@@ -227,6 +268,29 @@ mod tests {
         assert!(
             collection.features[1].properties.is_none(),
             "沒有 properties 的 feature 要能解析"
+        );
+    }
+
+    #[test]
+    fn loads_regions_with_site_and_coordinates() {
+        let regions = load_regions().expect("region.json 應該能載入");
+        let towns = region_towns(&regions);
+        assert_eq!(towns.len(), 368, "368 個鄉鎮");
+
+        let taipei = regions["臺北市"]["中正區"].clone();
+        assert_eq!(taipei.code, 100);
+        assert!((taipei.site - 1.944).abs() < 1e-9);
+        assert!((taipei.lat - 25.044_321_2).abs() < 1e-9);
+
+        // 金門縣的鄉鎮沒有 site 欄位 → 用舊版的預設值。
+        let kinmen = regions["金門縣"]
+            .values()
+            .next()
+            .expect("應該有金門縣的鄉鎮");
+        assert!(
+            (kinmen.site - DEFAULT_SITE).abs() < 1e-9,
+            "沒有 site 的鄉鎮要用預設值，得到 {}",
+            kinmen.site
         );
     }
 }
