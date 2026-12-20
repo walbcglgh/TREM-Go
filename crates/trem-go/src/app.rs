@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use trem_core::client::{Event, Mode};
 use trem_core::intensity::level_from_float;
 use trem_core::model::{ReportListItem, RtsStationRaw, StationRecord};
+use trem_core::shake::{parse as parse_shake, ShakeReport};
 
 /// 右側面板的寬度。
 const SIDE_WIDTH: f32 = 280.0;
@@ -120,6 +121,8 @@ pub struct TremGo {
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
     reports: Vec<ReportListItem>,
+    /// 最新的震度速報（收到更新報數才覆蓋）。
+    shake: Option<ShakeReport>,
     connection: Connection,
     /// 選中的測站索引。
     selected: Option<usize>,
@@ -180,6 +183,7 @@ impl TremGo {
             stations: Vec::new(),
             reading: HashMap::new(),
             reports: Vec::new(),
+            shake: None,
             connection: Connection::Connecting,
             selected: None,
             hovered: None,
@@ -262,8 +266,20 @@ impl TremGo {
                 self.handle_signals(signals);
                 self.revision += 1;
             }
-            // 震度速報留到後面的階段才接上。
-            Event::IntensityXml(_) | Event::Report(_) | Event::Info(_) | Event::Ping(_) => {}
+            Event::IntensityXml(xml) => match parse_shake(&xml) {
+                Ok(report) => {
+                    let newer = self
+                        .shake
+                        .as_ref()
+                        .is_none_or(|current| report.serial >= current.serial);
+                    if newer {
+                        self.shake = Some(report);
+                        self.revision += 1;
+                    }
+                }
+                Err(error) => log::warn!("震度速報解析失敗：{error}"),
+            },
+            Event::Report(_) | Event::Info(_) | Event::Ping(_) => {}
             Event::Unknown(_) => {}
             Event::Unsubscribed { topic, reason } => {
                 let topic = topic.as_deref().unwrap_or("未知的 topic");
@@ -359,11 +375,31 @@ impl TremGo {
         vec![theme::SURFACE_VARIANT; self.map.counties.districts.len()]
     }
 
+    /// 震度速報中某個鄉鎮的級數。
+    fn shake_level(&self, code: u32) -> Option<u8> {
+        let shake = self.shake.as_ref()?;
+        shake
+            .area
+            .iter()
+            .find_map(|(level, codes)| codes.contains(&code).then_some(*level))
+    }
+
     /// 鄉鎮的填色與邊框色 —— 有 EEW 時依預估震度上色，CWA 公布的區域加白框。
     fn town_style(&self) -> (Vec<Color32>, Option<Vec<Color32>>) {
         let count = self.map.towns.districts.len();
         let Some(eew) = self.board.current(clock::now_millis()) else {
-            return (vec![theme::SURFACE_VARIANT; count], None);
+            let mut colors = vec![theme::SURFACE_VARIANT; count];
+            if self.shake.is_some() {
+                for (index, district) in self.map.towns.districts.iter().enumerate() {
+                    let Some(code) = district.code else {
+                        continue;
+                    };
+                    if let Some(level) = self.shake_level(code) {
+                        colors[index] = theme::INTENSITY[level.min(9) as usize];
+                    }
+                }
+            }
+            return (colors, None);
         };
         let mut colors = vec![theme::SURFACE_VARIANT; count];
         let mut strokes = vec![theme::TOWN_OUTLINE; count];
@@ -847,12 +883,79 @@ impl TremGo {
                     // 有預警時先讓位給資訊卡，跟舊版一樣。
                     if self.board.active().is_empty() {
                         ui.add_space(10.0);
+                        self.shake_card(ui);
+                        if self.shake.is_some() {
+                            ui.add_space(10.0);
+                        }
                         self.reports_card(ui);
                     }
                     ui.add_space(10.0);
                     self.station_card(ui);
                 });
             });
+    }
+
+    /// 「震度速報」卡片 —— 收到 `trem.intensity.v1` 時顯示。
+    fn shake_card(&self, ui: &mut Ui) {
+        let Some(shake) = self.shake.as_ref() else {
+            return;
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("震度速報")
+                        .font(theme::body(15.0))
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("第 {} 報", shake.serial))
+                            .font(theme::body(12.0))
+                            .color(theme::MUTED),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                let level = shake.max.min(9);
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter().rect_filled(
+                    badge,
+                    theme::RADIUS_BADGE,
+                    theme::INTENSITY[level as usize],
+                );
+                ui.painter().text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    theme::intensity_label(level),
+                    theme::bold(26.0),
+                    theme::intensity_text_color(level),
+                );
+
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("最大 {} 級", theme::intensity_label(level)))
+                            .font(theme::bold(16.0))
+                            .color(theme::TEXT),
+                    );
+                    let status = match shake.status.as_str() {
+                        "issued" => "發表",
+                        "updated" => "更新",
+                        "final" => "最終",
+                        "cancel" => "取消",
+                        other => other,
+                    };
+                    let towns = shake.area.values().map(Vec::len).sum::<usize>();
+                    ui.label(
+                        RichText::new(format!("{status} · {towns} 個鄉鎮"))
+                            .font(theme::body(12.0))
+                            .color(theme::MUTED),
+                    );
+                });
+            });
+        });
     }
 
     /// 「近期地震報告」卡片。

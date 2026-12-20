@@ -126,12 +126,12 @@ impl MlModel {
         let outputs = self
             .model
             .run(tvec!(
-                tensor1(m),
-                tensor1(depth),
-                tensor1(ev_lat),
-                tensor1(ev_lon),
-                tensor1(t_lat),
-                tensor1(t_lon),
+                tensor1(m).into(),
+                tensor1(depth).into(),
+                tensor1(ev_lat).into(),
+                tensor1(ev_lon).into(),
+                tensor1(t_lat).into(),
+                tensor1(t_lon).into(),
             ))
             .map_err(|error| format!("ML 推論失敗：{error}"))?;
         if outputs.len() < 2 {
