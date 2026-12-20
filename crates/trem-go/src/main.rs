@@ -8,6 +8,7 @@
 mod app;
 mod audio;
 mod clock;
+mod config;
 mod eew;
 mod estimate;
 mod feed;
@@ -15,10 +16,13 @@ mod geo;
 mod map;
 mod theme;
 mod travel;
+mod tray;
 mod triangulate;
 mod wavefront;
 
+use auto_launch::{AutoLaunchBuilder, LinuxLaunchMode, MacOSLaunchMode, WindowsEnableMode};
 use egui::{FontData, FontDefinitions, FontFamily};
+use single_instance::SingleInstance;
 use std::sync::Arc;
 
 const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
@@ -26,6 +30,25 @@ const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const NOTO_SANS_TC: &[u8] = include_bytes!("../assets/fonts/NotoSansTC.ttf");
 
 fn main() -> eframe::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // 只允許一個實例：Linux 用 abstract unix socket、Windows 用 mutex、
+    // macOS 用 flock。guard 要留到程式結束。
+    let instance = match SingleInstance::new("trem-go") {
+        Ok(instance) => instance,
+        Err(error) => {
+            eprintln!("單一實例檢查失敗：{error}");
+            return Ok(());
+        }
+    };
+    if !instance.is_single() {
+        eprintln!("TREM-Go 已經在執行了。");
+        return Ok(());
+    }
+
+    let config = config::Config::load();
+    apply_autostart(config.behavior.start_with_system);
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TREM-Go")
@@ -38,13 +61,47 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TREM-Go",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(theme::visuals());
-            let app = app::TremGo::new(&cc.egui_ctx)?;
+            let app = app::TremGo::new(&cc.egui_ctx, config)?;
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
+}
+
+/// 依設定檔啟用或關閉開機自啟（寫入目前使用者的設定，不需要系統管理員）。
+fn apply_autostart(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        log::warn!("抓不到執行檔路徑，略過開機自啟設定");
+        return;
+    };
+    let Some(path) = exe.to_str() else {
+        log::warn!("執行檔路徑不是 UTF-8，略過開機自啟設定");
+        return;
+    };
+    let auto = AutoLaunchBuilder::new()
+        .set_app_name("TREM-Go")
+        .set_app_path(path)
+        .set_linux_launch_mode(LinuxLaunchMode::XdgAutostart)
+        .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
+        .build();
+    let auto = match auto {
+        Ok(auto) => auto,
+        Err(error) => {
+            log::warn!("開機自啟初始化失敗：{error}");
+            return;
+        }
+    };
+    let result = if enabled {
+        auto.enable()
+    } else {
+        auto.disable()
+    };
+    if let Err(error) = result {
+        log::warn!("開機自啟設定失敗：{error}");
+    }
 }
 
 /// 註冊字型。

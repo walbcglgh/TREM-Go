@@ -6,6 +6,7 @@
 
 use crate::audio::{Audio, Clip};
 use crate::clock;
+use crate::config::Config;
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
 use crate::estimate::{epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
@@ -13,6 +14,7 @@ use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
 use crate::theme;
 use crate::travel::TravelTable;
+use crate::tray::{Tray, TrayAction};
 use crate::wavefront;
 use egui::{
     pos2, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText,
@@ -33,12 +35,6 @@ const STATION_RADIUS: f32 = 4.5;
 const STATION_HIT: f32 = 12.0;
 /// EEW 資訊卡標題內層的高度（震度方塊 72 + 間距 4 + 頁尾 16 + 上下留白 16）。
 const EEW_BODY_HEIGHT: f32 = 108.0;
-/// 所在地鄉鎮代碼（`region.json` 的 code）。設定檔在 P4 接上，先用臺北市中正區。
-const DEFAULT_LOCATION: u32 = 100;
-/// 第一報時把視窗叫到最前面（舊版 `focusWindowWhenEew` 的預設值）。
-const FOCUS_ON_EEW: bool = true;
-/// 預警時把視窗置頂（舊版 `alwaysOnTopWhenEew` 的預設值是 false）。
-const ALWAYS_ON_TOP_ON_EEW: bool = false;
 
 /// 連線狀態。
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +101,8 @@ pub struct TremGo {
     map: Map,
     view: MapView,
     feed: Feed,
+    /// TOML 設定檔。
+    config: Config,
     /// 音效執行緒的把手。
     audio: Audio,
     /// 鄉鎮代碼 →（縣市, 鄉鎮）。
@@ -115,8 +113,6 @@ pub struct TremGo {
     travel: TravelTable,
     /// 生效中的強震即時警報。
     board: EewBoard,
-    /// 所在地的鄉鎮代碼（`None` 就不顯示所在地預估卡）。
-    location: Option<u32>,
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
@@ -135,17 +131,26 @@ pub struct TremGo {
     /// 是否已經依實際視窗大小調整過預設視角。
     fitted: bool,
     notice: Option<String>,
+    /// 是否已經試過建立系統匣圖示。
+    tray_checked: bool,
+    /// 系統匣圖示（建立失敗就沒有）。
+    tray: Option<Tray>,
+    /// 主視窗目前是否顯示（給系統匣切換用）。
+    window_visible: bool,
     show_legend: bool,
 }
 
 impl TremGo {
     /// 建立應用程式並啟動背景饋送。
-    pub fn new(ctx: &egui::Context) -> Result<Self, String> {
+    pub fn new(ctx: &egui::Context, config: Config) -> Result<Self, String> {
         let map = Map::load()?;
         let regions = crate::geo::load_regions()?;
         let names = region_names(&regions);
         let towns = region_towns(&regions);
         let travel = TravelTable::builtin()?;
+        if config.behavior.always_on_top {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
 
         let wake = ctx.clone();
         let feed = Feed::spawn(move || wake.request_repaint());
@@ -155,12 +160,12 @@ impl TremGo {
             map,
             view: MapView::taiwan(),
             feed,
+            config,
             audio: Audio::spawn(),
             names,
             towns,
             travel,
             board: EewBoard::default(),
-            location: Some(DEFAULT_LOCATION),
             stations: Vec::new(),
             reading: HashMap::new(),
             reports: Vec::new(),
@@ -172,6 +177,9 @@ impl TremGo {
             revision: 0,
             fitted: false,
             notice: None,
+            tray_checked: false,
+            tray: None,
+            window_visible: true,
             show_legend: true,
         })
     }
@@ -260,12 +268,17 @@ impl TremGo {
         for signal in signals {
             match signal {
                 Signal::Release { id, status } => {
+                    let flash = self.config.behavior.flash_window_when_eew;
                     // 舊版：新預警 Critical、更新 Informational、結束 Reset。
-                    self.ctx
-                        .send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                            UserAttentionType::Critical,
-                        ));
-                    self.audio.play(Clip::Cwa);
+                    if flash {
+                        self.ctx
+                            .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                                UserAttentionType::Critical,
+                            ));
+                    }
+                    if self.config.audio.enabled {
+                        self.audio.play(Clip::Cwa);
+                    }
 
                     // 舊版：第一報且目前沒有其他預警 → 把視窗叫到前面。
                     let first = self.board.active().len() == 1
@@ -274,10 +287,10 @@ impl TremGo {
                             .active()
                             .first()
                             .is_some_and(|eew| eew.id == id && eew.serial == 1);
-                    if first && FOCUS_ON_EEW {
+                    if first && self.config.behavior.focus_window_when_eew {
                         self.ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
-                    if ALWAYS_ON_TOP_ON_EEW {
+                    if self.config.behavior.always_on_top_when_eew {
                         self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                             WindowLevel::AlwaysOnTop,
                         ));
@@ -287,14 +300,18 @@ impl TremGo {
                     }
                 }
                 Signal::Update { status } => {
-                    self.ctx
-                        .send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                            UserAttentionType::Informational,
-                        ));
-                    if status == Status::Cancel {
-                        self.audio.play(Clip::Cancel);
-                    } else {
-                        self.audio.play(Clip::Update);
+                    if self.config.behavior.flash_window_when_eew {
+                        self.ctx
+                            .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                                UserAttentionType::Informational,
+                            ));
+                    }
+                    if self.config.audio.enabled {
+                        if status == Status::Cancel {
+                            self.audio.play(Clip::Cancel);
+                        } else {
+                            self.audio.play(Clip::Update);
+                        }
                     }
                 }
                 Signal::End => {
@@ -303,7 +320,9 @@ impl TremGo {
                             .send_viewport_cmd(ViewportCommand::RequestUserAttention(
                                 UserAttentionType::Reset,
                             ));
-                        if ALWAYS_ON_TOP_ON_EEW {
+                        if self.config.behavior.always_on_top_when_eew
+                            && !self.config.behavior.always_on_top
+                        {
                             self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                                 WindowLevel::Normal,
                             ));
@@ -523,7 +542,7 @@ impl TremGo {
 
     /// 所在地的預估震度與 P/S 波倒數（舊版 `calculateLocalExpectedWaveTime`）。
     fn local_estimate(&self, eew: &ActiveEew, now: u64) -> Option<LocalEstimate> {
-        let code = self.location?;
+        let code = self.config.location_code()?;
         let town = self.towns.iter().find(|town| town.code == code)?;
         let level = eew.expected.by_code.get(&code).copied().unwrap_or(0);
         let (_, distance) = epicenter_distance(eew.lat, eew.lon, town.lat, town.lon, eew.depth);
@@ -1026,6 +1045,36 @@ impl eframe::App for TremGo {
         self.pump();
         let signals = self.board.expire(clock::now_millis());
         self.handle_signals(signals);
+
+        // 系統匣要在事件迴圈跑起來之後建立（macOS 的限制）。
+        if !self.tray_checked {
+            self.tray_checked = true;
+            match Tray::new() {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => log::warn!("系統匣建立失敗：{error}"),
+            }
+        }
+        match self.tray.as_ref().and_then(Tray::poll) {
+            Some(TrayAction::ToggleVisible) => {
+                self.window_visible = !self.window_visible;
+                self.ctx
+                    .send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
+                if self.window_visible {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+            Some(TrayAction::Quit) => self.ctx.send_viewport_cmd(ViewportCommand::Close),
+            None => {}
+        }
+
+        // 關閉按鈕：依設定縮到系統匣，而不是直接結束。
+        if self.config.behavior.close_to_tray
+            && ui.ctx().input(|input| input.viewport().close_requested())
+        {
+            self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.window_visible = false;
+            self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
 
         // 有預警時波前圓與閃爍需要 100 毫秒的節奏，平常每秒更新時鐘就夠。
         let interval = if self.board.active().is_empty() {
