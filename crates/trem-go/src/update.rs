@@ -319,6 +319,9 @@ pub fn apply_staged(config: &UpdateConfig) {
     clear_staged(&dir);
 }
 
+/// 重啟時傳給新實例的參數 —— 讓它等舊實例結束再搶單一實例鎖。
+pub const RESTART_ARG: &str = "--restarted";
+
 /// 重新啟動目前程式以套用已下載的更新。
 pub fn restart() {
     let Ok(exe) = std::env::current_exe() else {
@@ -326,7 +329,11 @@ pub fn restart() {
         return;
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match std::process::Command::new(exe).args(args).spawn() {
+    match std::process::Command::new(exe)
+        .args(args)
+        .arg(RESTART_ARG)
+        .spawn()
+    {
         Ok(_) => std::process::exit(0),
         Err(error) => log::warn!("重新啟動失敗：{error}"),
     }

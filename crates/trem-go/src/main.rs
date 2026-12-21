@@ -39,17 +39,10 @@ fn main() -> eframe::Result<()> {
 
     // 只允許一個實例：Linux 用 abstract unix socket、Windows 用 mutex、
     // macOS 用 flock。guard 要留到程式結束。
-    let instance = match SingleInstance::new("trem-go") {
-        Ok(instance) => instance,
-        Err(error) => {
-            eprintln!("單一實例檢查失敗：{error}");
-            return Ok(());
-        }
-    };
-    if !instance.is_single() {
+    let Some(_instance) = acquire_instance() else {
         eprintln!("TREM-Go 已經在執行了。");
         return Ok(());
-    }
+    };
 
     let config = config::Config::load();
     // 上次背景下載的更新在這次啟動時先套用（驗簽、換執行檔）。
@@ -75,6 +68,29 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
+}
+
+/// 取得單一實例鎖。
+///
+/// 由更新重啟時（帶 [`update::RESTART_ARG`]）舊實例可能還沒完全結束，
+/// 這裡重試幾秒等它放掉鎖，避免新實例一起來就以為已經有別人在跑而退出。
+fn acquire_instance() -> Option<SingleInstance> {
+    let restarted = std::env::args().any(|arg| arg == update::RESTART_ARG);
+    let attempts = if restarted { 50 } else { 1 };
+    for attempt in 0..attempts {
+        match SingleInstance::new("trem-go") {
+            Ok(instance) if instance.is_single() => return Some(instance),
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("單一實例檢查失敗：{error}");
+                return None;
+            }
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    None
 }
 
 /// 依設定檔啟用或關閉開機自啟（寫入目前使用者的設定，不需要系統管理員）。
