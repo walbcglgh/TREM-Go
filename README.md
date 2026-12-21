@@ -26,7 +26,8 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
 
-`box.json` 偵測框已載入；自動更新的發佈流程（`latest.json` 與簽章）仍待建立。
+`box.json` 偵測框已載入；推送 `v*` 標籤即由 Release workflow 建置三平台執行檔、
+簽章並產生 `latest.json`（見「發佈與自動更新」）。
 
 ## 進度
 
@@ -53,7 +54,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - macOS：`~/Library/Application Support/TREM-Go/config.toml`
 - Linux：`$XDG_CONFIG_HOME/TREM-Go/config.toml`（通常是 `~/.config/TREM-Go/config.toml`）
 
-設定檔分成 `audio`、`behavior`、`location` 三節。預設所在地是鄉鎮代碼 `100`（臺北市中正區），
+設定檔分成 `audio`、`behavior`、`location`、`update` 四節。預設所在地是鄉鎮代碼 `100`（臺北市中正區），
 可在 `[location]` 改成 `region.json` 的鄉鎮代碼；空字串會關閉所在地預估卡。
 
 其他行為包含：
@@ -108,11 +109,43 @@ cargo test --workspace
 
 另外還有一個 live API smoke job，直接連線新版 SSE 確認四個 topic 仍可正常解碼。
 
+## 發佈與自動更新
+
+自動更新沿用 Tauri updater 的 `latest.json` 格式與 minisign 簽章。
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 標籤
+（或手動觸發 `Release` workflow 並輸入標籤）時：
+
+1. 檢查標籤與 `Cargo.toml` 的 `workspace.package.version` 一致
+2. 在 Linux、Windows、macOS（arm64）建置 `trem-go` 並打包
+3. 有設定簽章金鑰時對壓縮檔簽章，並產生含 `windows-x86_64`、`darwin-aarch64`、
+   `linux-x86_64` 三個平台的 `latest.json`
+4. 建立 GitHub Release 並上傳所有檔案
+
+首次使用前要設定一次金鑰（與 Tauri 相同）：
+
+```sh
+npx @tauri-apps/cli@2 signer generate -w ~/.tauri/trem-go.key
+```
+
+- 輸出的**公鑰**（base64 字串）填進設定檔 `[update] pubkey`
+- `~/.tauri/trem-go.key` 的內容設為 GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY`
+- 若產生金鑰時設了密碼，再設 secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；沒設密碼可留空
+
+沒設 `TAURI_SIGNING_PRIVATE_KEY` 時 workflow 仍會發佈執行檔，但不簽章、不產生 `latest.json`，
+用戶端的自動更新也就不會動作。發佈新版本的流程：
+
+1. 修改 `Cargo.toml` 的 `workspace.package.version` 並提交
+2. `git tag v0.1.1 && git push origin v0.1.1`
+
 ## 目前限制
 
-- 自動更新需要自行在 GitHub Releases 提供 `latest.json` 與 minisign 簽章，並把公鑰填進設定檔；
-  專案尚未附發佈流程
-- RTS 地震的替代波前與偵測框已實作，LPGM（長週期地震動）圖層尚未加入
+- 自動更新需要 `latest.json` 與簽章，也就是 Release workflow 必須先設定好
+  `TAURI_SIGNING_PRIVATE_KEY` secret 與 `[update] pubkey`
+- LPGM（長週期地震動）圖層無法加入：TREM-Lite 使用的
+  `api-1.exptech.dev/api/v2/trem/lpgm/{unix_s}` 與舊版測站清單 `api/v1/trem/station`
+  已下線（實測 `api-1.exptech.dev` 與 core 節點皆回 404），現行 API 沒有替代來源
+- 僅提供 HTTP 重播；TREM-Lite 的資料夾重播（讀取本機影格檔）未實作
+- 自動更新僅支援 Linux、Windows x86_64 與 macOS arm64 的建置產物
 
 ## 授權
 

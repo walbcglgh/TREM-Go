@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要發佈的標籤（例如 v0.1.0，須與 Cargo.toml 版本一致）"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # 有設這兩個 secret 才會簽章、產生 latest.json；沒設就只發佈未簽章的執行檔。
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            asset: TREM-Go-linux-x86_64.tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            asset: TREM-Go-windows-x86_64.zip
+          - os: macos-latest
+            target: darwin-aarch64
+            asset: TREM-Go-darwin-aarch64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Check version matches tag
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "標籤 $TAG 與 Cargo.toml 的版本 v$version 不一致"
+            exit 1
+          fi
+
+      # trem-go 的 eframe/winit 需要 X11、Wayland 與 xkbcommon 的開發檔；
+      # rodio（cpal）在 Linux 走 ALSA。
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libgl1-mesa-dev libegl1-mesa-dev \
+            libasound2-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p trem-go
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Push-Location target/release
+          Compress-Archive -Path trem-go.exe -DestinationPath "../../dist/${{ matrix.asset }}"
+          Pop-Location
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.asset }}" -C target/release trem-go
+
+      # Tauri 的簽章就是 minisign：簽章檔是 base64 的 minisign 文字格式，
+      # 與 trem-go 的 update::verify 相符。
+      - name: Sign
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: npx --yes @tauri-apps/cli@2 signer sign "dist/${{ matrix.asset }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build latest.json
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, sys
+
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          base = f"https://github.com/{os.environ['REPO']}/releases/download/{tag}"
+          assets = {
+              "windows-x86_64": "TREM-Go-windows-x86_64.zip",
+              "darwin-aarch64": "TREM-Go-darwin-aarch64.tar.gz",
+              "linux-x86_64": "TREM-Go-linux-x86_64.tar.gz",
+          }
+          dist = pathlib.Path("dist")
+          platforms = {}
+          for key, asset in assets.items():
+              if not (dist / asset).exists():
+                  print(f"缺少 {asset}", file=sys.stderr)
+                  sys.exit(1)
+              sig = dist / (asset + ".sig")
+              if not sig.exists():
+                  print(f"{asset} 沒有簽章（未設定 TAURI_SIGNING_PRIVATE_KEY），不產生 latest.json")
+                  sys.exit(0)
+              platforms[key] = {
+                  "signature": sig.read_text().strip(),
+                  "url": f"{base}/{asset}",
+              }
+          manifest = {
+              "version": version,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+          print("已產生 dist/latest.json：", ", ".join(platforms))
+          PY
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: TREM-Go ${{ github.event.inputs.tag || github.ref_name }}
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
