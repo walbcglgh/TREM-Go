@@ -18,10 +18,12 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - TREM-Lite EEW 生命週期：只收 CWA、serial 遞增才更新、逾時與取消、多場輪播
 - 地震學運算：P/S 走時表、衰減預估、ML 震度預估、波前圓、S 波影響範圍、震央叉叉
 - 震度速報 XML 解析、地圖著色與右側資訊卡
+- RTS 測站音效（PGA／震度門檻）與地震報告明細（點選報告可看縣市震度並在地圖標出點位）
+- ML 震度機率（TDN-IntensityCLF 分類器）顯示
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
 
-地震報告詳細內容、重播、PiP、自動更新與 CLF 機率顯示仍在 P5 排程中。
+重播、PiP 與自動更新仍在 P5 排程中。
 
 ## 進度
 
@@ -61,7 +63,9 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 系統匣支援「顯示／隱藏」與「結束 TREM-Go」
 
 音效直接嵌入執行檔，沿用 TREM-Tauri 舊版 `trem_default` 的 `cwa.wav`、`update.wav`、
-`report.wav` 與 `cancel.wav`；`update.wav` 音量為 0.6，其餘為 1.0。
+`report.wav` 與 `cancel.wav`，以及 TREM-Lite 的 RTS 測站音效
+`PGA1.mp3`、`PGA2.mp3`、`SHINDO0.mp3`、`SHINDO1.mp3`、`SHINDO2.mp3`；
+`update.wav` 音量為 0.6，其餘為 1.0。
 
 ## 資料授權與來源標示
 
@@ -79,8 +83,10 @@ API 以 [官方文件](https://exptech.dev/docs/api/start) 與 TREM-Lite 最新�
 |---|---|---|
 | 介面設計、震度色票 | TREM-Tauri | AGPL-3.0 |
 | 音效 | TREM-Tauri | AGPL-3.0 |
+| RTS 測站音效 | TREM-Lite | AGPL-3.0 |
 | 地圖邊界資料 | TREM-Tauri | AGPL-3.0 |
 | 震度預估模型 | [TDN-IntensityGMM-TW](https://huggingface.co/walbcglgh/TDN-IntensityGMM-TW) | Apache-2.0 |
+| 震度分類模型 | [TDN-IntensityGMM-TW](https://huggingface.co/walbcglgh/TDN-IntensityGMM-TW) | Apache-2.0 |
 
 ## 開發與 CI
 
@@ -97,10 +103,8 @@ cargo test --workspace
 
 ## 目前限制
 
-- `eq.report.v1` 地震報告的詳細內容與重播尚未使用（已播放舊版 report 音效）
-- `box.json` 偵測框尚未載入
-- RTS 的 PGA／震度音效閾值規則尚未實作
-- P5 的重播、PiP、自動更新與 CLF 機率顯示尚未完成
+- `box.json` 偵測框尚未載入（v1 RTS feed 已沒有伺服器端 box，目前只畫 `rts.eq` 的 S 波前圓）
+- 重播、PiP 與自動更新尚未完成
 
 ## 授權
 
