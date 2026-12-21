@@ -376,10 +376,10 @@ impl TremGo {
     fn pump(&mut self) {
         for message in self.feed.drain() {
             match message {
-                FeedMessage::Connected { .. } => {
+                FeedMessage::Connected => {
                     self.connection = Connection::Connected;
                 }
-                FeedMessage::Reconnecting { delay, .. } => {
+                FeedMessage::Reconnecting { delay } => {
                     self.connection = Connection::Reconnecting {
                         delay_secs: delay.as_secs_f32(),
                     };

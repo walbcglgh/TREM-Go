@@ -36,9 +36,9 @@ const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub enum FeedMessage {
     /// 串流已建立。
-    Connected { host: String, mode: Mode },
+    Connected,
     /// 串流中斷，`delay` 秒後會重連。
-    Reconnecting { reason: String, delay: Duration },
+    Reconnecting { delay: Duration },
     /// 串流上的一個事件。
     Event(Event),
     /// 重播 archive 的震度速報（JSON 格式，不是即時串流的 XML）。
@@ -213,15 +213,12 @@ async fn run_live<F: Fn() + Send + 'static>(
                         wake();
                     }
                 }
-                LiveEvent::Connected { host, mode } => {
-                    let _ = tx.send(FeedMessage::Connected {
-                        host: host.to_string(),
-                        mode,
-                    });
+                LiveEvent::Connected { .. } => {
+                    let _ = tx.send(FeedMessage::Connected);
                     wake();
                 }
-                LiveEvent::Reconnecting { reason, delay, host: _ } => {
-                    let _ = tx.send(FeedMessage::Reconnecting { reason, delay });
+                LiveEvent::Reconnecting { delay, .. } => {
+                    let _ = tx.send(FeedMessage::Reconnecting { delay });
                     wake();
                     // 退避期間仍要能接收重播命令。
                     let sleep = tokio::time::sleep(delay);
