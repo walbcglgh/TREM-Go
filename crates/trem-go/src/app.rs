@@ -1967,7 +1967,6 @@ impl TremGo {
             self.settings.open = false;
         }
         self.apply_settings_changes(changes);
-        self.show_location_window(ctx);
     }
 
     /// 把設定視窗收集的變更一次套用。
@@ -2557,6 +2556,7 @@ impl eframe::App for TremGo {
         self.side_panel(&ctx);
         self.top_left(&ctx);
         self.show_settings(&ctx);
+        self.show_location_window(&ctx);
         self.bottom_left(&ctx);
         self.legend(&ctx);
         self.notice_bar(&ctx);
