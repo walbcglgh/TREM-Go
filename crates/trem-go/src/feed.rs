@@ -3,15 +3,23 @@
 //! 一條 tokio 執行緒負責：抓測站清單、抓報告清單、維持 SSE 串流。
 //! 收到的事件透過 `std::sync::mpsc` 交給 UI，UI 每幀把佇列清空。
 //!
+//! 地震報告重播（舊版 `ReplayControler`、TREM-Lite `replay.ts`）也走同一條
+//! 執行緒：進入重播時收掉 SSE，改成依重播時鐘每秒輪詢 archive；結束或
+//! 使用者停止後再重新連回即時串流。
+//!
 //! 這個模組不碰任何 egui 的東西 —— 方便之後換成別的 GUI 或加 headless 模式。
 
+use crate::clock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use trem_core::client::{Event, Mode};
 use trem_core::endpoint::{HostPool, CORE_HOSTS, CORE_STATIC_HOSTS};
 use trem_core::live::{LiveEvent, LiveStream};
 use trem_core::model::{ReportListItem, StationRecord};
+use trem_core::replay::{self, PollPlan, ReplayClock};
 use trem_core::report;
+use trem_core::shake::{self, ShakeReport};
 use trem_core::sse::LIVE_TOPICS;
 use trem_core::station::parse_stations;
 
@@ -20,6 +28,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 報告清單要抓幾筆。
 const REPORT_COUNT: u32 = 30;
+
+/// 重播每次輪詢的間隔 —— TREM-Lite `HTTP_TIMEOUT.LOOP` 是 1000 毫秒。
+const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 饋送執行緒傳給 UI 的訊息。
 #[derive(Debug)]
@@ -30,17 +41,31 @@ pub enum FeedMessage {
     Reconnecting { reason: String, delay: Duration },
     /// 串流上的一個事件。
     Event(Event),
+    /// 重播 archive 的震度速報（JSON 格式，不是即時串流的 XML）。
+    Shake(ShakeReport),
     /// 測站清單載入完成。
     Stations(Vec<StationRecord>),
     /// 報告清單載入完成。
     Reports(Vec<ReportListItem>),
     /// 載入失敗（測站或報告）。
     Failed { what: &'static str, reason: String },
+    /// 重播結束；`expired` 為 true 表示跑滿 600 秒自動結束。
+    ReplayEnded { report_id: String, expired: bool },
+}
+
+/// UI 傳給饋送執行緒的命令。
+#[derive(Debug)]
+enum FeedCommand {
+    /// 開始（或切換到）某場報告的重播。
+    StartReplay { start_ms: u64, report_id: String },
+    /// 停止重播，回到即時串流。
+    StopReplay,
 }
 
 /// 饋送的接收端。
 pub struct Feed {
     rx: Receiver<FeedMessage>,
+    commands: UnboundedSender<FeedCommand>,
 }
 
 impl Feed {
@@ -50,6 +75,7 @@ impl Feed {
     /// 就能讓 UI 在有新資料時立刻重畫，而不必固定輪詢。
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (commands, command_rx) = unbounded_channel();
         std::thread::Builder::new()
             .name("trem-feed".to_string())
             .spawn(move || {
@@ -67,20 +93,37 @@ impl Feed {
                         return;
                     }
                 };
-                runtime.block_on(run(&tx, &wake));
+                runtime.block_on(run(&tx, &wake, command_rx));
             })
             .expect("無法啟動背景執行緒");
-        Self { rx }
+        Self { rx, commands }
     }
 
     /// 把目前為止收到的訊息全部取出（不阻塞）。
     pub fn drain(&self) -> Vec<FeedMessage> {
         self.rx.try_iter().collect()
     }
+
+    /// 開始重播（`start_ms` 是重播起點的 Unix 毫秒）。
+    pub fn start_replay(&self, start_ms: u64, report_id: String) {
+        let _ = self.commands.send(FeedCommand::StartReplay {
+            start_ms,
+            report_id,
+        });
+    }
+
+    /// 停止重播，回到即時串流。
+    pub fn stop_replay(&self) {
+        let _ = self.commands.send(FeedCommand::StopReplay);
+    }
 }
 
-/// 饋送主迴圈。
-async fn run<F: Fn() + Send + 'static>(tx: &Sender<FeedMessage>, wake: &F) {
+/// 饋送主迴圈：即時串流與重播之間切換。
+async fn run<F: Fn() + Send + 'static>(
+    tx: &Sender<FeedMessage>,
+    wake: &F,
+    mut commands: UnboundedReceiver<FeedCommand>,
+) {
     let http = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
         Ok(http) => http,
         Err(error) => {
@@ -97,6 +140,47 @@ async fn run<F: Fn() + Send + 'static>(tx: &Sender<FeedMessage>, wake: &F) {
     fetch_reports(&http, tx).await;
     wake();
 
+    let mut replay: Option<ReplaySession> = None;
+    loop {
+        if let Some(session) = replay.take() {
+            match run_replay(&http, tx, wake, &mut commands, session).await {
+                ReplayOutcome::Done => {
+                    // 重播期間可能出了新報告，回到即時前補抓一次清單。
+                    fetch_reports(&http, tx).await;
+                    wake();
+                }
+                ReplayOutcome::Switch(next) => replay = Some(next),
+            }
+            continue;
+        }
+        match run_live(&http, tx, wake, &mut commands).await {
+            LiveOutcome::Replay(request) => replay = Some(ReplaySession::new(request)),
+            LiveOutcome::Fatal => return,
+        }
+    }
+}
+
+/// 即時串流跑完的原因。
+enum LiveOutcome {
+    /// 收到開始重播的命令。
+    Replay(ReplayRequest),
+    /// 無法繼續（例如無法建立客戶端）。
+    Fatal,
+}
+
+/// 開始重播的請求。
+struct ReplayRequest {
+    start_ms: u64,
+    report_id: String,
+}
+
+/// 維持即時 SSE 串流，直到收到重播命令或無法繼續。
+async fn run_live<F: Fn() + Send + 'static>(
+    http: &reqwest::Client,
+    tx: &Sender<FeedMessage>,
+    wake: &F,
+    commands: &mut UnboundedReceiver<FeedCommand>,
+) -> LiveOutcome {
     let mut live = match LiveStream::new(LIVE_TOPICS.to_vec(), Mode::Live) {
         Ok(live) => live,
         Err(error) => {
@@ -105,40 +189,196 @@ async fn run<F: Fn() + Send + 'static>(tx: &Sender<FeedMessage>, wake: &F) {
                 reason: error.to_string(),
             });
             wake();
-            return;
+            return LiveOutcome::Fatal;
         }
     };
 
     loop {
-        match live.next().await {
-            LiveEvent::Event(event) => {
-                // 收到報告事件就重新抓清單 —— 報告是完整快照，不保證逐筆推送。
-                let refresh = matches!(event, Event::Report(_));
-                let _ = tx.send(FeedMessage::Event(event));
-                wake();
-                if refresh {
-                    fetch_reports(&http, tx).await;
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(FeedCommand::StartReplay { start_ms, report_id }) => {
+                    return LiveOutcome::Replay(ReplayRequest { start_ms, report_id });
+                }
+                Some(FeedCommand::StopReplay) => {}
+                None => return LiveOutcome::Fatal,
+            },
+            event = live.next() => match event {
+                LiveEvent::Event(event) => {
+                    // 收到報告事件就重新抓清單 —— 報告是完整快照，不保證逐筆推送。
+                    let refresh = matches!(event, Event::Report(_));
+                    let _ = tx.send(FeedMessage::Event(event));
+                    wake();
+                    if refresh {
+                        fetch_reports(http, tx).await;
+                        wake();
+                    }
+                }
+                LiveEvent::Connected { host, mode } => {
+                    let _ = tx.send(FeedMessage::Connected {
+                        host: host.to_string(),
+                        mode,
+                    });
                     wake();
                 }
-            }
-            LiveEvent::Connected { host, mode } => {
-                let _ = tx.send(FeedMessage::Connected {
-                    host: host.to_string(),
-                    mode,
-                });
-                wake();
-            }
-            LiveEvent::Reconnecting {
-                reason,
-                delay,
-                host: _,
-            } => {
-                let _ = tx.send(FeedMessage::Reconnecting { reason, delay });
-                wake();
-                tokio::time::sleep(delay).await;
+                LiveEvent::Reconnecting { reason, delay, host: _ } => {
+                    let _ = tx.send(FeedMessage::Reconnecting { reason, delay });
+                    wake();
+                    // 退避期間仍要能接收重播命令。
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            command = commands.recv() => match command {
+                                Some(FeedCommand::StartReplay { start_ms, report_id }) => {
+                                    return LiveOutcome::Replay(ReplayRequest { start_ms, report_id });
+                                }
+                                Some(FeedCommand::StopReplay) => {}
+                                None => return LiveOutcome::Fatal,
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// 一場重播的狀態。
+struct ReplaySession {
+    start_ms: u64,
+    report_id: String,
+    /// 進入重播當下的本機時間（毫秒）。
+    local_ms: u64,
+    /// 已輪詢次數（從 1 起算）。
+    count: u64,
+}
+
+impl ReplaySession {
+    fn new(request: ReplayRequest) -> Self {
+        Self {
+            start_ms: request.start_ms,
+            report_id: request.report_id,
+            local_ms: clock::now_millis(),
+            count: 0,
+        }
+    }
+}
+
+/// 重播跑完的原因。
+enum ReplayOutcome {
+    /// 停止或到期，回到即時串流。
+    Done,
+    /// 使用者改按另一場報告的重播。
+    Switch(ReplaySession),
+}
+
+/// 依重播時鐘每秒輪詢 archive，直到停止、切換報告或滿 600 秒。
+async fn run_replay<F: Fn() + Send + 'static>(
+    http: &reqwest::Client,
+    tx: &Sender<FeedMessage>,
+    wake: &F,
+    commands: &mut UnboundedReceiver<FeedCommand>,
+    mut session: ReplaySession,
+) -> ReplayOutcome {
+    let replay_clock = ReplayClock::new(session.start_ms, session.local_ms);
+    loop {
+        let local = clock::now_millis();
+        if replay_clock.expired(local) {
+            let _ = tx.send(FeedMessage::ReplayEnded {
+                report_id: session.report_id.clone(),
+                expired: true,
+            });
+            wake();
+            return ReplayOutcome::Done;
+        }
+
+        session.count += 1;
+        let plan = replay::poll_plan(session.count);
+        poll_once(http, tx, replay_clock.now(local), plan).await;
+        wake();
+
+        // 固定每秒一次；等待期間仍可接收停止或切換報告的命令。
+        let sleep = tokio::time::sleep(REPLAY_INTERVAL);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                command = commands.recv() => match command {
+                    Some(FeedCommand::StartReplay { start_ms, report_id }) => {
+                        return ReplayOutcome::Switch(ReplaySession {
+                            start_ms,
+                            report_id,
+                            local_ms: clock::now_millis(),
+                            count: 0,
+                        });
+                    }
+                    Some(FeedCommand::StopReplay) => {
+                        let _ = tx.send(FeedMessage::ReplayEnded {
+                            report_id: session.report_id.clone(),
+                            expired: false,
+                        });
+                        wake();
+                        return ReplayOutcome::Done;
+                    }
+                    None => return ReplayOutcome::Done,
+                },
             }
         }
     }
+}
+
+/// 抓重播時鐘當下的那一秒：RTS、EEW 每次都抓，震度速報依 `plan`。
+async fn poll_once(http: &reqwest::Client, tx: &Sender<FeedMessage>, now_ms: u64, plan: PollPlan) {
+    // TREM-Lite 用 `Math.round(time / 1000)` 取秒。
+    let second = (now_ms + 500) / 1_000;
+    let rts_path = format!("/api/v3/trem/rts/{second}");
+    let eew_path = format!("/api/v2/eq/eew/{second}");
+    let (rts, eew) = tokio::join!(get_core(http, &rts_path), get_core(http, &eew_path));
+
+    if let Some(text) = rts {
+        match replay::parse_rts(&text) {
+            Ok(Some(frame)) => {
+                let _ = tx.send(FeedMessage::Event(Event::Rts(frame)));
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("重播 RTS 解析失敗：{error}"),
+        }
+    }
+    if let Some(text) = eew {
+        match replay::parse_eew(&text) {
+            Ok(list) => {
+                let _ = tx.send(FeedMessage::Event(Event::Eew(list)));
+            }
+            Err(error) => log::warn!("重播 EEW 解析失敗：{error}"),
+        }
+    }
+    if plan.intensity {
+        let path = format!("/api/v3/trem/intensity/{second}");
+        if let Some(text) = get_core(http, &path).await {
+            for report in shake::parse_archive(&text) {
+                let _ = tx.send(FeedMessage::Shake(report));
+            }
+        }
+    }
+}
+
+/// 從 Core 節點抓一份 archive 文字；失敗時換下一個 host 重試。
+async fn get_core(http: &reqwest::Client, path: &str) -> Option<String> {
+    let mut pool = HostPool::new(&CORE_HOSTS);
+    for _ in 0..CORE_HOSTS.len() {
+        let host = pool.current();
+        match http.get(format!("{host}{path}")).send().await {
+            Ok(response) if response.status().is_success() => match response.text().await {
+                Ok(text) => return Some(text),
+                Err(error) => log::warn!("重播 {path} 讀取失敗：{error}"),
+            },
+            Ok(response) => log::warn!("重播 {path} 回 HTTP {}", response.status().as_u16()),
+            Err(error) => log::warn!("重播 {path} 連線失敗：{error}"),
+        }
+        pool.advance();
+    }
+    None
 }
 
 /// 抓測站清單。端點的 `Content-Type` 標 JSON，內容其實是 CSV。

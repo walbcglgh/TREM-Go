@@ -119,6 +119,53 @@ pub fn parse(xml: &str) -> Result<ShakeReport, Error> {
     })
 }
 
+/// 解析 v3 重播 archive 的震度速報（JSON 陣列）。
+///
+/// archive 的 `id` 是 epoch 秒，與 live XML 的 `EventID` 是同一個瞬間；
+/// 這裡換算成毫秒，讓兩邊的 [`ShakeReport`] 可以直接比較。
+pub fn parse_archive(json: &str) -> Vec<ShakeReport> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        #[serde(default)]
+        id: f64,
+        #[serde(default)]
+        serial: u32,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        area: HashMap<String, Vec<u32>>,
+    }
+
+    let Ok(items) = serde_json::from_str::<Vec<Item>>(json) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if !item.id.is_finite() || item.id <= 0.0 {
+                return None;
+            }
+            let mut area = HashMap::new();
+            for (level, codes) in item.area {
+                let Ok(level) = level.parse::<u8>() else {
+                    continue;
+                };
+                if (1..=9).contains(&level) {
+                    area.insert(level, codes);
+                }
+            }
+            let max = area.keys().copied().max().unwrap_or(0);
+            Some(ShakeReport {
+                id: (item.id * 1_000.0) as u64,
+                serial: item.serial,
+                status: item.status,
+                max,
+                area,
+            })
+        })
+        .collect()
+}
+
 fn attr(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, Error> {
     for attribute in e.attributes() {
         let attribute = attribute?;
@@ -258,5 +305,26 @@ mod tests {
             parse("<trem></trem>"),
             Err(Error::Missing("EventID"))
         ));
+    }
+
+    #[test]
+    fn parses_archive_json() {
+        let json = r#"[{"source":"core-tnn1","id":1790494393,"serial":2,"status":"final",
+            "ts":1790494463840,"eq":[1790494393],
+            "area":{"2":[970],"1":[972,973],"0":[999]}}]"#;
+        let reports = parse_archive(json);
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.id, 1_790_494_393_000, "epoch 秒換算成毫秒");
+        assert_eq!(report.serial, 2);
+        assert_eq!(report.status, "final");
+        assert_eq!(report.max, 2);
+        assert_eq!(report.area[&2], vec![970]);
+        assert_eq!(report.area[&1], vec![972, 973]);
+        assert!(!report.area.contains_key(&0), "0 級不列入");
+
+        assert!(parse_archive("[]").is_empty());
+        assert!(parse_archive("not json").is_empty());
+        assert!(parse_archive(r#"[{"id":0,"serial":1}]"#).is_empty());
     }
 }

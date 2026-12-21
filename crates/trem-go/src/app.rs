@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use trem_core::client::{Event, Mode};
 use trem_core::intensity::level_from_float;
 use trem_core::model::{CityIntensity, Report, ReportListItem, RtsStationRaw, StationRecord};
+use trem_core::replay::{self, ReplayClock};
 use trem_core::shake::{parse as parse_shake, ShakeReport};
 
 /// 右側面板的寬度。
@@ -71,6 +72,14 @@ impl Connection {
             Self::Reconnecting { .. } => theme::ALERT.linear_multiply(0.7),
         }
     }
+}
+
+/// 進行中的地震報告重播。
+struct ReplayUi {
+    /// 正在重播的報告編號。
+    report_id: String,
+    /// 重播時鐘 —— 預警過期、取消超時都依它判斷。
+    clock: ReplayClock,
 }
 
 /// 一個測站。
@@ -161,6 +170,8 @@ pub struct TremGo {
     pip_open: bool,
     /// 使用者按了子母畫面的關閉 —— 記住是哪一場預警，換場才再顯示。
     pip_dismissed_for: Option<String>,
+    /// 進行中的地震報告重播（沒有就是即時模式）。
+    replay: Option<ReplayUi>,
     show_legend: bool,
 }
 
@@ -229,6 +240,7 @@ impl TremGo {
             window_visible: true,
             pip_open: false,
             pip_dismissed_for: None,
+            replay: None,
             show_legend: true,
         })
     }
@@ -300,7 +312,104 @@ impl TremGo {
                     self.notice = Some(format!("{what}載入失敗：{reason}"));
                 }
                 FeedMessage::Event(event) => self.on_event(event),
+                FeedMessage::Shake(report) => self.apply_shake(report),
+                FeedMessage::ReplayEnded { report_id, expired } => {
+                    self.on_replay_ended(&report_id, expired);
+                }
             }
+        }
+    }
+
+    /// 目前的時間（毫秒）—— 重播時是重播時鐘，否則就是本機時鐘。
+    fn now_ms(&self) -> u64 {
+        match &self.replay {
+            Some(replay) => replay.clock.now(clock::now_millis()),
+            None => clock::now_millis(),
+        }
+    }
+
+    /// 套用一則震度速報：同一場看報數，不同場看 id。
+    fn apply_shake(&mut self, report: ShakeReport) {
+        let newer = self.shake.as_ref().is_none_or(|current| {
+            report.id > current.id || (report.id == current.id && report.serial >= current.serial)
+        });
+        if newer {
+            self.shake = Some(report);
+            self.revision += 1;
+        }
+    }
+
+    /// 清掉即時／重播的暫態 —— 進出重播時什麼都不該跨過邊界。
+    fn reset_live_state(&mut self) {
+        self.board = EewBoard::default();
+        self.reading.clear();
+        self.rts_eq.clear();
+        self.rts_audio = RtsAudio::default();
+        self.clf_probs = None;
+        self.shake = None;
+        self.connection = Connection::Connecting;
+        self.revision += 1;
+    }
+
+    /// 進入重播：記住重播時鐘並清掉即時資料。
+    fn enter_replay(&mut self, report_id: String, start_ms: u64) {
+        self.replay = Some(ReplayUi {
+            report_id,
+            clock: ReplayClock::new(start_ms, clock::now_millis()),
+        });
+        self.reset_live_state();
+    }
+
+    /// 離開重播：回到即時模式，等待串流重連。
+    fn leave_replay(&mut self) {
+        if self.replay.take().is_some() {
+            self.reset_live_state();
+        }
+    }
+
+    /// 開始（或切換）某份報告的重播。
+    fn toggle_replay(&mut self, report_id: &str) {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.report_id == report_id)
+        {
+            self.stop_replay();
+            return;
+        }
+        let Some(time) = self
+            .reports
+            .iter()
+            .find(|item| item.id == report_id)
+            .map(|item| item.time)
+        else {
+            return;
+        };
+        let start = replay::start_time(time);
+        self.feed.start_replay(start, report_id.to_string());
+        self.enter_replay(report_id.to_string(), start);
+    }
+
+    /// 停止重播（按下停止或點重播膠囊）。
+    fn stop_replay(&mut self) {
+        if self.replay.is_some() {
+            self.feed.stop_replay();
+            self.leave_replay();
+        }
+    }
+
+    /// 背景回報重播結束（到期或停止）。
+    fn on_replay_ended(&mut self, report_id: &str, expired: bool) {
+        if self
+            .replay
+            .as_ref()
+            .is_none_or(|replay| replay.report_id != report_id)
+        {
+            return;
+        }
+        self.leave_replay();
+        if expired {
+            self.notice = Some("重播已滿 600 秒，自動結束".to_string());
         }
     }
 
@@ -332,27 +441,16 @@ impl TremGo {
                 self.revision += 1;
             }
             Event::Eew(list) => {
-                let signals = self.board.apply_with_ml(
-                    &list,
-                    clock::now_millis(),
-                    &self.towns,
-                    self.ml.as_ref(),
-                );
+                let now = self.now_ms();
+                let signals = self
+                    .board
+                    .apply_with_ml(&list, now, &self.towns, self.ml.as_ref());
                 self.handle_signals(signals);
                 self.refresh_clf();
                 self.revision += 1;
             }
             Event::IntensityXml(xml) => match parse_shake(&xml) {
-                Ok(report) => {
-                    let newer = self
-                        .shake
-                        .as_ref()
-                        .is_none_or(|current| report.serial >= current.serial);
-                    if newer {
-                        self.shake = Some(report);
-                        self.revision += 1;
-                    }
-                }
+                Ok(report) => self.apply_shake(report),
                 Err(error) => log::warn!("震度速報解析失敗：{error}"),
             },
             Event::Report(message) => {
@@ -405,10 +503,12 @@ impl TremGo {
         if signals.is_empty() {
             return;
         }
+        // 重播時照樣播預警音效，但不要閃視窗、跳通知或把視窗釘在最上層。
+        let replaying = self.replay.is_some();
         for signal in signals {
             match signal {
                 Signal::Release { id, status } => {
-                    let flash = self.config.behavior.flash_window_when_eew;
+                    let flash = self.config.behavior.flash_window_when_eew && !replaying;
                     // 舊版：新預警 Critical、更新 Informational、結束 Reset。
                     if flash {
                         self.ctx
@@ -427,7 +527,7 @@ impl TremGo {
                             .active()
                             .first()
                             .is_some_and(|eew| eew.id == id && eew.serial == 1);
-                    if first && self.config.behavior.focus_window_when_eew {
+                    if first && self.config.behavior.focus_window_when_eew && !replaying {
                         self.ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                     if first && self.config.behavior.focus_map_when_eew {
@@ -441,17 +541,23 @@ impl TremGo {
                             self.focus_map_on_eew(&target);
                         }
                     }
-                    if self.config.behavior.always_on_top_when_eew {
+                    if self.config.behavior.always_on_top_when_eew && !replaying {
                         self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                             WindowLevel::AlwaysOnTop,
                         ));
                     }
-                    if let Some(eew) = self.board.active().iter().find(|eew| eew.id == id) {
+                    if let Some(eew) = self
+                        .board
+                        .active()
+                        .iter()
+                        .find(|eew| eew.id == id)
+                        .filter(|_| !replaying)
+                    {
                         notify_eew(eew, status);
                     }
                 }
                 Signal::Update { status } => {
-                    if self.config.behavior.flash_window_when_eew {
+                    if self.config.behavior.flash_window_when_eew && !replaying {
                         self.ctx
                             .send_viewport_cmd(ViewportCommand::RequestUserAttention(
                                 UserAttentionType::Informational,
@@ -468,16 +574,18 @@ impl TremGo {
                 Signal::End => {
                     if self.board.active().is_empty() {
                         self.clf_probs = None;
-                        self.ctx
-                            .send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                                UserAttentionType::Reset,
-                            ));
-                        if self.config.behavior.always_on_top_when_eew
-                            && !self.config.behavior.always_on_top
-                        {
-                            self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                                WindowLevel::Normal,
-                            ));
+                        if !replaying {
+                            self.ctx
+                                .send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                                    UserAttentionType::Reset,
+                                ));
+                            if self.config.behavior.always_on_top_when_eew
+                                && !self.config.behavior.always_on_top
+                            {
+                                self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                                    WindowLevel::Normal,
+                                ));
+                            }
                         }
                     }
                 }
@@ -507,7 +615,7 @@ impl TremGo {
     /// 鄉鎮的填色與邊框色 —— 有 EEW 時依預估震度上色，CWA 公布的區域加白框。
     fn town_style(&self) -> (Vec<Color32>, Option<Vec<Color32>>) {
         let count = self.map.towns.districts.len();
-        let Some(eew) = self.board.current(clock::now_millis()) else {
+        let Some(eew) = self.board.current(self.now_ms()) else {
             let mut colors = vec![theme::SURFACE_VARIANT; count];
             if self.shake.is_some() {
                 for (index, district) in self.map.towns.districts.iter().enumerate() {
@@ -577,7 +685,7 @@ impl TremGo {
 
     /// S 波的徑向漸層（底圖之前）。
     fn paint_wave_fills(&self, painter: &egui::Painter, rect: Rect) {
-        let now = clock::now_millis();
+        let now = self.now_ms();
         for eew in self.board.active() {
             let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
             wavefront::paint_s_fill(painter, eew, &wave, self.view, rect);
@@ -605,7 +713,7 @@ impl TremGo {
 
     /// P/S 波前圓與震央叉叉（底圖之後）。
     fn paint_waves(&self, painter: &egui::Painter, rect: Rect) {
-        let now = clock::now_millis();
+        let now = self.now_ms();
         // 舊版的叉叉每 500 毫秒閃一次。
         let blink = (now / 500).is_multiple_of(2);
         for eew in self.board.active() {
@@ -749,9 +857,9 @@ impl TremGo {
         }
     }
 
-    /// 選中地震報告的震央叉叉與鄉鎮震度點（沒有 EEW 時才畫）。
+    /// 選中地震報告的震央叉叉與鄉鎮震度點（沒有 EEW、也不在重播時才畫）。
     fn paint_report(&self, painter: &egui::Painter, rect: Rect) {
-        if !self.board.active().is_empty() {
+        if self.replay.is_some() || !self.board.active().is_empty() {
             return;
         }
         let Some(id) = self.selected_report.as_deref() else {
@@ -801,7 +909,7 @@ impl TremGo {
             self.clf_probs = None;
             return;
         };
-        let Some(eew) = self.board.current(clock::now_millis()) else {
+        let Some(eew) = self.board.current(self.now_ms()) else {
             self.clf_probs = None;
             return;
         };
@@ -908,7 +1016,7 @@ impl TremGo {
 
     /// 資訊卡標題 —— 依狀態上色，下面接預警內容或「目前無發布地震預警」。
     fn eew_header(&self, ui: &mut Ui) {
-        let now = clock::now_millis();
+        let now = self.now_ms();
         let active = self.board.active();
         let current = self.board.current(now);
         let width = ui.available_width();
@@ -1115,9 +1223,21 @@ impl TremGo {
             .anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE, EDGE))
             .show(ctx, |ui| {
                 ui.set_width(SIDE_WIDTH);
-                let now = clock::now_millis();
+                let now = self.now_ms();
                 ui.vertical(|ui| {
-                    status_pill(ui, &self.connection);
+                    let mut stop_replay = false;
+                    match self.replay.as_ref() {
+                        Some(replay) => {
+                            let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
+                            if replay_pill(ui, elapsed).clicked() {
+                                stop_replay = true;
+                            }
+                        }
+                        None => status_pill(ui, &self.connection),
+                    }
+                    if stop_replay {
+                        self.stop_replay();
+                    }
                     ui.add_space(10.0);
                     self.eew_card(ui);
                     // 舊版把所在地預估卡放在資訊卡下面，一場預警一張。
@@ -1288,6 +1408,9 @@ impl TremGo {
     /// 「近期地震報告」卡片。
     fn reports_card(&mut self, ui: &mut Ui) {
         let mut clicked: Option<String> = None;
+        // 重播中只顯示重播起點之前（以及正在重播）的報告。
+        let replay_start = self.replay.as_ref().map(|replay| replay.clock.start_ms());
+        let replay_id = self.replay.as_ref().map(|replay| replay.report_id.clone());
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1314,7 +1437,13 @@ impl TremGo {
                 .max_height(300.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for item in self.reports.iter().take(12) {
+                    let visible = self.reports.iter().filter(|item| match replay_start {
+                        Some(start) => {
+                            item.time < start || replay_id.as_deref() == Some(item.id.as_str())
+                        }
+                        None => true,
+                    });
+                    for item in visible.take(12) {
                         let selected = self.selected_report.as_deref() == Some(item.id.as_str());
                         if report_row(ui, item, selected).clicked() {
                             clicked = Some(item.id.clone());
@@ -1333,15 +1462,20 @@ impl TremGo {
     }
 
     /// 選中報告的明細卡片 —— 位置、規模、深度、時間與各縣市震度。
-    fn report_detail_card(&self, ui: &mut Ui) {
-        let Some(id) = self.selected_report.as_deref() else {
+    fn report_detail_card(&mut self, ui: &mut Ui) {
+        let Some(id) = self.selected_report.clone() else {
             return;
         };
         let Some(row) = self.reports.iter().find(|item| item.id == id) else {
             return;
         };
-        let detail = self.report_details.get(id);
+        let detail = self.report_details.get(&id);
+        let active = self
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.report_id == id);
         let level = row.int.or(row.trem).unwrap_or(0).min(9);
+        let mut toggle = false;
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1357,6 +1491,25 @@ impl TremGo {
                             .color(theme::FAINT),
                     );
                 });
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                let label = if active {
+                    "■ 停止重播"
+                } else {
+                    "▶ 重播此報告"
+                };
+                if pill_button(ui, label).clicked() {
+                    toggle = true;
+                }
+                if active {
+                    ui.label(
+                        RichText::new("重播中")
+                            .font(theme::body(11.0))
+                            .color(theme::EEW_WARN),
+                    );
+                }
             });
             ui.add_space(8.0);
 
@@ -1459,6 +1612,9 @@ impl TremGo {
                     }
                 });
         });
+        if toggle {
+            self.toggle_replay(&id);
+        }
     }
 
     /// 「即時地震資料」卡片 —— 顯示選中測站的讀數。
@@ -1608,9 +1764,9 @@ impl TremGo {
         if !hidden {
             self.pip_dismissed_for = None;
         }
-        let eew = if hidden && self.config.behavior.show_pip {
+        let eew = if hidden && self.config.behavior.show_pip && self.replay.is_none() {
             self.board
-                .current(clock::now_millis())
+                .current(self.now_ms())
                 .filter(|eew| self.pip_dismissed_for.as_deref() != Some(eew.id.as_str()))
                 .cloned()
         } else {
@@ -1681,7 +1837,7 @@ impl TremGo {
 impl eframe::App for TremGo {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump();
-        let signals = self.board.expire(clock::now_millis());
+        let signals = self.board.expire(self.now_ms());
         self.handle_signals(signals);
 
         // 系統匣要在事件迴圈跑起來之後建立（macOS 的限制）。
@@ -2169,6 +2325,25 @@ fn status_pill(ui: &mut Ui, connection: &Connection) {
                     .color(theme::TEXT),
             );
         });
+}
+
+/// 重播中的狀態膠囊 —— 黃底黑字，點擊停止重播。
+fn replay_pill(ui: &mut Ui, elapsed_secs: u64) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 40.0), Sense::click());
+    let fill = if response.hovered() {
+        theme::EEW_WARN.linear_multiply(0.9)
+    } else {
+        theme::EEW_WARN
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
+    ui.painter().text(
+        pos2(rect.min.x + 16.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("重播中 {elapsed_secs} / 600 秒（點擊停止）"),
+        theme::body(14.0),
+        theme::BLACK,
+    );
+    response
 }
 
 /// 膠囊按鈕。
