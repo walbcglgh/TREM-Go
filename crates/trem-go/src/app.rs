@@ -186,6 +186,10 @@ pub struct TremGo {
     update_staged: Option<String>,
     /// 最後一個資料事件的時間（毫秒）—— 判斷更新重啟的安靜時段。
     last_event_ms: u64,
+    /// 報告列表是否展開顯示全部。
+    reports_expanded: bool,
+    /// 上次按「複製」的時間（毫秒）—— 短暫顯示「已複製」。
+    copied_at: Option<u64>,
     show_legend: bool,
 }
 
@@ -262,6 +266,8 @@ impl TremGo {
             updater,
             update_staged: None,
             last_event_ms: clock::now_millis(),
+            reports_expanded: false,
+            copied_at: None,
             show_legend: true,
         })
     }
@@ -1581,6 +1587,7 @@ impl TremGo {
     /// 「近期地震報告」卡片。
     fn reports_card(&mut self, ui: &mut Ui) {
         let mut clicked: Option<String> = None;
+        let mut expand = false;
         // 重播中只顯示重播起點之前（以及正在重播）的報告。
         let replay_start = self.replay.as_ref().map(|replay| replay.clock.start_ms());
         let replay_id = self.replay.as_ref().map(|replay| replay.report_id.clone());
@@ -1592,7 +1599,14 @@ impl TremGo {
                         .color(theme::TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill_button(ui, "顯示更多 →");
+                    let label = if self.reports_expanded {
+                        "收起 ↑"
+                    } else {
+                        "顯示更多 →"
+                    };
+                    if pill_button(ui, label).clicked() {
+                        expand = true;
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -1606,8 +1620,14 @@ impl TremGo {
                 return;
             }
 
+            let height = if self.reports_expanded { 460.0 } else { 300.0 };
+            let limit = if self.reports_expanded {
+                usize::MAX
+            } else {
+                12
+            };
             ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let visible = self.reports.iter().filter(|item| match replay_start {
@@ -1616,7 +1636,7 @@ impl TremGo {
                         }
                         None => true,
                     });
-                    for item in visible.take(12) {
+                    for item in visible.take(limit) {
                         let selected = self.selected_report.as_deref() == Some(item.id.as_str());
                         if report_row(ui, item, selected).clicked() {
                             clicked = Some(item.id.clone());
@@ -1625,6 +1645,9 @@ impl TremGo {
                     }
                 });
         });
+        if expand {
+            self.reports_expanded = !self.reports_expanded;
+        }
         if let Some(id) = clicked {
             if self.selected_report.as_deref() == Some(id.as_str()) {
                 self.selected_report = None;
@@ -1651,6 +1674,11 @@ impl TremGo {
         let (link_label, link_url) = report::web_url(&row.id, row.trem);
         let mut toggle = false;
         let mut open: Option<String> = None;
+        let mut copy = false;
+        let copied = self
+            .copied_at
+            .is_some_and(|at| self.now_ms().saturating_sub(at) < 1_500);
+        let summary = report_summary(&row, detail);
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1680,6 +1708,16 @@ impl TremGo {
                 }
                 if pill_button(ui, link_label).clicked() {
                     open = Some(link_url.clone());
+                }
+                if pill_button(ui, "複製").clicked() {
+                    copy = true;
+                }
+                if copied {
+                    ui.label(
+                        RichText::new("已複製")
+                            .font(theme::body(11.0))
+                            .color(theme::MUTED),
+                    );
                 }
                 if active {
                     ui.label(
@@ -1793,16 +1831,20 @@ impl TremGo {
         if let Some(url) = open {
             self.ctx.open_url(egui::OpenUrl::new_tab(url));
         }
+        if copy {
+            self.ctx.copy_text(summary);
+            self.copied_at = Some(self.now_ms());
+        }
         if toggle {
             self.toggle_replay(&id);
         }
     }
 
-    /// 「即時地震資料」卡片 —— 顯示選中測站的讀數。
+    /// 「即時地動資料」卡片 —— 顯示選中測站的讀數。
     fn station_card(&self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.label(
-                RichText::new("即時地震資料")
+                RichText::new("即時地動資料")
                     .font(theme::body(15.0))
                     .color(theme::TEXT),
             );
@@ -2599,6 +2641,39 @@ fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
         theme::TEXT,
     );
     response
+}
+
+/// 報告「複製」按鈕的文字摘要。
+fn report_summary(row: &ReportListItem, detail: Option<&Report>) -> String {
+    let mut text = format!(
+        "地震報告 {}\n{}\n規模 M{:.1}　深度 {:.1} km\n{} 發震",
+        row.id,
+        row.loc,
+        row.mag,
+        row.depth,
+        clock::format_millis(row.time)
+    );
+    if let Some(report) = detail {
+        if let Some(trem) = report.trem {
+            text.push_str(&format!(
+                "\nTREM 最大震度 {}",
+                theme::intensity_label(trem.min(9))
+            ));
+        }
+        if !report.list.is_empty() {
+            let mut counties: Vec<(&String, &CityIntensity)> = report.list.iter().collect();
+            counties.sort_by(|a, b| b.1.int.cmp(&a.1.int).then_with(|| a.0.cmp(b.0)));
+            text.push_str("\n各地最大震度：");
+            for (county, city) in counties {
+                text.push_str(&format!(
+                    "\n{} {}",
+                    theme::intensity_label(city.int.min(9)),
+                    county
+                ));
+            }
+        }
+    }
+    text
 }
 
 /// 報告清單的一列（可點選）。

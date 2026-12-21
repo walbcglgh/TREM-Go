@@ -22,6 +22,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 地震報告重播（HTTP archive 每秒輪詢，最長 600 秒自動結束）
 - 子母畫面（主視窗隱藏或最小化時以置頂小視窗顯示預警）
 - 自動更新：背景下載、minisign 驗簽，安靜時自動重啟（下次啟動套用）
+- 報告明細：重播、報告網頁連結、複製摘要、縣市震度列表與地圖點位
 - ML 震度機率（TDN-IntensityCLF 分類器）顯示
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
@@ -36,7 +37,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - [x] P2 介面
 - [x] P3 警報體驗
 - [x] P4 桌面整合
-- [ ] P5 進階功能（進行中）
+- [x] P5 進階功能（LPGM 端點已下線、資料夾重播未實作，見「目前限制」）
 
 ## 架構
 
