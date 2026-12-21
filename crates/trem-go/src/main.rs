@@ -64,6 +64,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
+            // 明確鎖定深色主題，否則系統是淺色時 egui 的視窗會用淺色 widgets。
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             cc.egui_ctx.set_visuals(theme::visuals());
             cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
                 style
@@ -71,13 +73,13 @@ fn main() -> eframe::Result<()> {
                     .insert(egui::TextStyle::Heading, theme::bold(18.0));
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Body, theme::body(14.0));
+                    .insert(egui::TextStyle::Body, theme::body(15.0));
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Button, theme::bold(13.0));
+                    .insert(egui::TextStyle::Button, theme::bold(14.0));
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Small, theme::body(11.0));
+                    .insert(egui::TextStyle::Small, theme::body(12.0));
             });
             let app = app::TremGo::new(&cc.egui_ctx, config)?;
             Ok(Box::new(app) as Box<dyn eframe::App>)
