@@ -32,7 +32,7 @@ jobs:
           - os: windows-latest
             target: windows-x86_64
             asset: TREM-Go-windows-x86_64.zip
-          - os: macos-latest
+          - os: macos-14
             target: darwin-aarch64
             asset: TREM-Go-darwin-aarch64.tar.gz
     steps:
