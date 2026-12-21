@@ -108,8 +108,9 @@ impl ClfModel {
         for town in towns {
             features.extend_from_slice(&feature_row(mag, depth, lat, lon, town.lat, town.lon));
         }
-        let input = tract_ndarray::Array2::from_shape_vec((self.batch, FEATURES), features)
-            .map_err(|error| format!("建立 CLF 特徵矩陣失敗：{error}"))?;
+        let input: Tensor = tract_ndarray::Array2::from_shape_vec((self.batch, FEATURES), features)
+            .map_err(|error| format!("建立 CLF 特徵矩陣失敗：{error}"))?
+            .into();
 
         let outputs = self
             .model

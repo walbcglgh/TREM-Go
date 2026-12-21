@@ -2091,7 +2091,7 @@ fn report_row(ui: &mut Ui, item: &ReportListItem, selected: bool) -> Response {
                 });
             });
         });
-    let id = ui.id().with(("report-row", item.id.as_str()));
+    let id = ui.scope_id().with(("report-row", item.id.as_str()));
     ui.interact(inner.response.rect, id, Sense::click())
 }
 
