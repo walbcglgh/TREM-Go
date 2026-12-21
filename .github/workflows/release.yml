@@ -87,6 +87,21 @@ jobs:
           mkdir -p dist
           tar -czf "dist/${{ matrix.asset }}" -C target/release trem-go
 
+      # Windows 安裝程式（Inno Setup，免管理員、裝到使用者目錄）。
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $version = "${{ github.event.inputs.tag || github.ref_name }}"
+          if ($version.StartsWith("v")) { $version = $version.Substring(1) }
+          & $iscc "/DAppVersion=$version" "packaging\windows\trem-go.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Tauri 的簽章就是 minisign：簽章檔是 base64 的 minisign 文字格式，
       # 與 trem-go 的 update::verify 相符。
       - name: Sign

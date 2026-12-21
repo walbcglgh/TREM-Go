@@ -4,7 +4,7 @@
 資料邏輯與功能對齊 [TREM-Lite](https://github.com/ExpTechTW/TREM-Lite)。
 
 > [!NOTE]
-> 早期開發階段（目前版本 v0.1.0），功能與設定可能變動。
+> 早期開發階段（目前版本 v0.1.1），功能與設定可能變動。
 
 ## 功能
 
@@ -24,9 +24,13 @@
 
 | 平台 | 檔案 |
 |---|---|
-| Windows x86_64 | `TREM-Go-windows-x86_64.zip` |
+| Windows x86_64（安裝程式） | `TREM-Go-<版本>-windows-x86_64-setup.exe` |
+| Windows x86_64（免安裝） | `TREM-Go-windows-x86_64.zip` |
 | macOS arm64 | `TREM-Go-darwin-aarch64.tar.gz` |
 | Linux x86_64 | `TREM-Go-linux-x86_64.tar.gz` |
+
+Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Programs\TREM-Go`，會建立開始功能表與桌面捷徑並附解除安裝。
+免安裝版解壓縮後直接執行 `trem-go.exe` 即可。macOS 沒有 `.dmg`，解壓縮後執行 `trem-go`。
 
 ## 設定檔
 
@@ -76,7 +80,8 @@ cargo test --workspace
 另有 live API smoke job 直接連線新版 SSE，確認四個 topic 可正常解碼。
 
 發佈新版本：改 `Cargo.toml` 的 `workspace.package.version` → commit → 推 `v*` 標籤。
-[`.github/workflows/release.yml`](.github/workflows/release.yml) 會建置三平台、簽章、產生 `latest.json` 並發佈 GitHub Release。
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 會建置三平台、簽章、產生 `latest.json` 並發佈 GitHub Release；
+Windows 另以 Inno Setup（[`packaging/windows/trem-go.iss`](packaging/windows/trem-go.iss)）產出安裝程式。
 簽章金鑰與 Tauri 相同（`npx @tauri-apps/cli@2 signer generate -w ~/.tauri/trem-go.key`）：公鑰內建在
 `crates/trem-go/src/config.rs` 的 `UPDATE_PUBKEY`，私鑰設為 Actions secret `TAURI_SIGNING_PRIVATE_KEY`
 （有密碼再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
@@ -105,6 +110,7 @@ API 以[官方文件](https://exptech.dev/docs/api/start)與 TREM-Lite 最新版
 - LPGM（長週期地震動）圖層無法加入：TREM-Lite 使用的 `api-1.exptech.dev/api/v2/trem/lpgm/{unix_s}` 與舊版測站清單 `api/v1/trem/station` 已下線（實測 `api-1.exptech.dev` 與 core 節點皆回 404），現行 API 沒有替代來源
 - 僅提供 HTTP 重播；TREM-Lite 的資料夾重播（讀取本機影格檔）未實作
 - 自動更新僅支援 Linux x86_64、Windows x86_64 與 macOS arm64
+- macOS 沒有 `.dmg` 安裝程式，執行檔未簽章（沒有 Apple 開發者憑證），首次開啟需手動允許
 
 ## 授權
 
