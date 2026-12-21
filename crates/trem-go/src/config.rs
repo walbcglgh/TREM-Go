@@ -39,6 +39,8 @@ pub struct BehaviorConfig {
     pub always_on_top_when_eew: bool,
     /// 平常就把視窗置頂。
     pub always_on_top: bool,
+    /// 主視窗隱藏或最小化時，用子母畫面顯示預警（舊版 `show-pip`）。
+    pub show_pip: bool,
     /// 按關閉時縮到系統匣而不是結束。
     pub close_to_tray: bool,
     /// 開機時自動啟動。
@@ -72,6 +74,7 @@ impl Default for BehaviorConfig {
             flash_window_when_eew: true,
             always_on_top_when_eew: false,
             always_on_top: false,
+            show_pip: true,
             close_to_tray: true,
             start_with_system: false,
         }
@@ -159,6 +162,7 @@ mod tests {
         assert!(config.behavior.flash_window_when_eew);
         assert!(!config.behavior.always_on_top_when_eew);
         assert!(!config.behavior.always_on_top);
+        assert!(config.behavior.show_pip);
         assert!(config.behavior.close_to_tray);
         assert!(!config.behavior.start_with_system);
         assert_eq!(config.location_code(), Some(100));

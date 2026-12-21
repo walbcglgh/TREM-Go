@@ -157,6 +157,10 @@ pub struct TremGo {
     tray: Option<Tray>,
     /// 主視窗目前是否顯示（給系統匣切換用）。
     window_visible: bool,
+    /// 子母畫面視窗目前是否開著。
+    pip_open: bool,
+    /// 使用者按了子母畫面的關閉 —— 記住是哪一場預警，換場才再顯示。
+    pip_dismissed_for: Option<String>,
     show_legend: bool,
 }
 
@@ -223,6 +227,8 @@ impl TremGo {
             tray_checked: false,
             tray: None,
             window_visible: true,
+            pip_open: false,
+            pip_dismissed_for: None,
             show_legend: true,
         })
     }
@@ -1591,6 +1597,58 @@ impl TremGo {
             });
     }
 
+    /// 子母畫面 —— 主視窗隱藏或最小化、且有生效中的預警時顯示（舊版 `show-pip`）。
+    fn show_pip(&mut self) {
+        let viewport_id = egui::ViewportId::from_hash_of("trem-pip");
+        let minimized = self
+            .ctx
+            .input(|input| input.viewport().minimized)
+            .unwrap_or(false);
+        let hidden = !self.window_visible || minimized;
+        if !hidden {
+            self.pip_dismissed_for = None;
+        }
+        let eew = if hidden && self.config.behavior.show_pip {
+            self.board
+                .current(clock::now_millis())
+                .filter(|eew| self.pip_dismissed_for.as_deref() != Some(eew.id.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        let Some(eew) = eew else {
+            if self.pip_open {
+                self.pip_open = false;
+                self.ctx
+                    .send_viewport_cmd_to(viewport_id, ViewportCommand::Close);
+            }
+            return;
+        };
+
+        self.pip_open = true;
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("TREM-Go 子母畫面")
+            .with_inner_size([300.0, 152.0])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top();
+        let mut return_main = false;
+        let mut dismiss = false;
+        self.ctx
+            .show_viewport_immediate(viewport_id, viewport, |ui, _class| {
+                paint_pip(ui, &eew, &mut return_main, &mut dismiss);
+            });
+        if return_main {
+            self.window_visible = true;
+            self.pip_dismissed_for = None;
+            self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        if dismiss {
+            self.pip_dismissed_for = Some(eew.id.clone());
+        }
+    }
+
     /// 滑鼠懸停的鄉鎮名稱。
     fn town_tooltip(&self, ctx: &egui::Context) {
         let Some((index, pos)) = self.hovered_town else {
@@ -1674,6 +1732,7 @@ impl eframe::App for TremGo {
         self.legend(&ctx);
         self.notice_bar(&ctx);
         self.town_tooltip(&ctx);
+        self.show_pip();
     }
 }
 
@@ -1701,6 +1760,144 @@ fn notify_eew(eew: &ActiveEew, status: Status) {
         .summary(&format!("地震速報（{kind}）"))
         .body(&format!("{location}　M{:.1}　最大震度{max}", eew.mag))
         .show();
+}
+
+/// 子母畫面的內容 —— 狀態色標題列（可拖曳）、震度方塊、地點與規模深度。
+fn paint_pip(ui: &mut Ui, eew: &ActiveEew, return_main: &mut bool, dismiss: &mut bool) {
+    let rect = ui.max_rect();
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, theme::RADIUS_CARD, theme::SURFACE);
+
+    let (fill, foreground) = match eew.status {
+        Status::Warn => (theme::EEW_WARN, theme::BLACK),
+        Status::Alert => (theme::EEW_ALERT, theme::TEXT),
+        Status::Cancel => (theme::EEW_CANCEL, theme::TEXT),
+    };
+
+    // 標題列：左邊狀態文字，右邊「返回主視窗」與「關閉」；整條可拖曳。
+    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 28.0));
+    let bar_radius = CornerRadius {
+        nw: 16,
+        ne: 16,
+        sw: 0,
+        se: 0,
+    };
+    painter.rect_filled(bar, bar_radius, fill);
+    let drag = ui.interact(bar, ui.scope_id().with("pip-drag"), Sense::click_and_drag());
+    if drag.dragged() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    let status = match eew.status {
+        Status::Warn => "地震速報（注意）",
+        Status::Alert => "地震速報（警報）",
+        Status::Cancel => "地震速報（取消）",
+    };
+    painter.text(
+        pos2(bar.min.x + 10.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        status,
+        theme::bold(13.0),
+        foreground,
+    );
+
+    let close = Rect::from_min_size(pos2(bar.max.x - 26.0, bar.min.y + 4.0), Vec2::splat(20.0));
+    let close_response = ui.interact(close, ui.scope_id().with("pip-close"), Sense::click());
+    painter.text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        theme::bold(16.0),
+        foreground,
+    );
+    if close_response.clicked() {
+        *dismiss = true;
+    }
+    let back = Rect::from_min_size(pos2(bar.max.x - 52.0, bar.min.y + 4.0), Vec2::splat(20.0));
+    let back_response = ui.interact(back, ui.scope_id().with("pip-back"), Sense::click());
+    painter.text(
+        back.center(),
+        Align2::CENTER_CENTER,
+        "↗",
+        theme::bold(14.0),
+        foreground,
+    );
+    if back_response.clicked() {
+        *return_main = true;
+    }
+
+    // 震度方塊與文字。
+    let body = Rect::from_min_max(
+        pos2(rect.min.x + 12.0, bar.max.y + 12.0),
+        pos2(rect.max.x - 12.0, rect.max.y - 12.0),
+    );
+    let box_rect = Rect::from_min_size(body.min, Vec2::splat(64.0));
+    let level = if eew.max == 0 {
+        None
+    } else {
+        Some(eew.max.min(9))
+    };
+    painter.rect_filled(
+        box_rect,
+        theme::RADIUS_INTENSITY_BOX,
+        theme::INTENSITY[level.unwrap_or(0) as usize],
+    );
+    painter.text(
+        box_rect.center(),
+        Align2::CENTER_CENTER,
+        level.map(theme::intensity_label).unwrap_or("?"),
+        theme::bold(40.0),
+        level
+            .map(theme::intensity_text_color)
+            .unwrap_or(theme::TEXT),
+    );
+
+    let text_x = box_rect.max.x + 12.0;
+    let location = if eew.loc.is_empty() {
+        "未知區域"
+    } else {
+        eew.loc.as_str()
+    };
+    painter.text(
+        pos2(text_x, body.min.y + 10.0),
+        Align2::LEFT_CENTER,
+        location,
+        theme::bold(17.0),
+        theme::TEXT,
+    );
+    painter.text(
+        pos2(text_x, body.min.y + 33.0),
+        Align2::LEFT_CENTER,
+        format!("M {:.1}　深度 {:.1} ㎞", eew.mag, eew.depth),
+        theme::body(13.0),
+        theme::MUTED,
+    );
+    let serial = if eew.is_final {
+        format!("#{} (最終)", eew.serial)
+    } else {
+        format!("第 {} 報", eew.serial)
+    };
+    painter.text(
+        pos2(text_x, body.min.y + 54.0),
+        Align2::LEFT_CENTER,
+        serial,
+        theme::body(12.0),
+        theme::MUTED,
+    );
+
+    if eew.status == Status::Cancel {
+        painter.rect_filled(
+            body,
+            theme::RADIUS_INNER,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        );
+        painter.text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            "此地震速報已取消",
+            theme::bold(16.0),
+            theme::TEXT,
+        );
+    }
 }
 
 /// 所在地預估卡 —— 舊版 `WaveTimer.vue`。
