@@ -130,24 +130,29 @@ pub fn paint_rings_at(
     }
 }
 
-/// 只畫 S 波前圓 —— TREM-Lite 在 `rts.eq` 非空時用這個代替偵測框。
-pub fn paint_s_ring_at(
+/// 只畫 S 波前圓，自訂顏色與透明度 —— RTS 地震的替代波前用。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_s_ring_colored(
     painter: &Painter,
     lat: f64,
     lon: f64,
-    status: Status,
     wave: &WaveDistance,
     view: MapView,
     rect: Rect,
+    color: Color32,
+    opacity: f32,
 ) {
-    if status == Status::Cancel || wave.s <= 0.0 {
+    if wave.s <= 0.0 {
         return;
     }
     let points = ring_points(lat, lon, wave.s, view, rect, CIRCLE_STEPS);
-    painter.add(Shape::closed_line(
-        points,
-        Stroke::new(2.0, wave_color(status)),
-    ));
+    let color = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+    painter.add(Shape::closed_line(points, Stroke::new(2.0, color)));
 }
 
 /// 震央的叉叉 —— 白框紅心，與舊版 `CrossMarker` 一樣。

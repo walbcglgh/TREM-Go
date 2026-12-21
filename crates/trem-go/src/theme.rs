@@ -78,6 +78,22 @@ pub const INTENSITY: [Color32; 10] = [
     Color32::from_rgb(0x96, 0x00, 0xc8), // 7
 ];
 
+/// 偵測框與 RTS 地震波的顏色（TREM-Lite `COLOR.BOX`）：綠、黃、紅。
+pub const BOX: [Color32; 3] = [
+    Color32::from_rgb(0x00, 0xdb, 0x00),
+    Color32::from_rgb(0xea, 0xc1, 0x00),
+    Color32::from_rgb(0xff, 0x00, 0x00),
+];
+
+/// 偵測框的顏色：1 級以下綠、2–3 級黃、4 級以上紅（TREM-Lite `LEVEL_COLOR`）。
+pub fn box_color(level: u8) -> Color32 {
+    match level {
+        0..=1 => BOX[0],
+        2..=3 => BOX[1],
+        _ => BOX[2],
+    }
+}
+
 /// 震度色塊上的文字色。
 ///
 /// 4 級與 5 弱是亮黃／亮橘，白字看不清，改用黑字。

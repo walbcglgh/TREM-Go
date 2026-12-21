@@ -7,6 +7,7 @@
 
 mod app;
 mod audio;
+mod boxes;
 mod clf;
 mod clock;
 mod config;

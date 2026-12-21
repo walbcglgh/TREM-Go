@@ -5,11 +5,12 @@
 //! 這裡用 egui 的 `CentralPanel` 畫地圖、`Area` 疊浮動層，重現同一個版面。
 
 use crate::audio::{Audio, Clip};
+use crate::boxes;
 use crate::clf::ClfModel;
 use crate::clock;
 use crate::config::Config;
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
-use crate::estimate::{epicenter_distance, local_countdown};
+use crate::estimate::{distance_km, epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
 use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
@@ -86,6 +87,11 @@ struct ReplayUi {
 struct Station {
     id: String,
     plane: Vec2,
+    /// 經緯度 —— 算最近地震與所屬偵測框用。
+    lat: f64,
+    lon: f64,
+    /// 測站落在哪個偵測框。
+    box_id: Option<u32>,
     working: bool,
     /// 鄉鎮代碼對應的（縣市, 鄉鎮）。
     place: Option<(String, String)>,
@@ -419,6 +425,9 @@ impl TremGo {
             .map(|record| Station {
                 id: record.id,
                 plane: project(record.lon, record.lat),
+                lat: record.lat,
+                lon: record.lon,
+                box_id: boxes::box_of(record.lon, record.lat),
                 working: record.work == 1,
                 place: self.names.get(&record.code).cloned(),
             })
@@ -679,6 +688,7 @@ impl TremGo {
             .paint(&painter, self.view, rect, self.revision, &style);
 
         self.paint_waves(&painter, rect);
+        self.paint_boxes(&painter, rect);
         self.paint_stations(&painter, rect);
         self.paint_report(&painter, rect);
     }
@@ -689,25 +699,6 @@ impl TremGo {
         for eew in self.board.active() {
             let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
             wavefront::paint_s_fill(painter, eew, &wave, self.view, rect);
-        }
-        if self.board.active().is_empty() {
-            for eq in &self.rts_eq {
-                if eq[3] == 0.0 {
-                    continue;
-                }
-                let wave = self
-                    .travel
-                    .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
-                wavefront::paint_s_fill_at(
-                    painter,
-                    eq[0],
-                    eq[1],
-                    Status::Warn,
-                    &wave,
-                    self.view,
-                    rect,
-                );
-            }
         }
     }
 
@@ -728,24 +719,142 @@ impl TremGo {
                 blink || eew.status == Status::Cancel,
             );
         }
-        if self.board.active().is_empty() {
-            for eq in &self.rts_eq {
-                if eq[3] == 0.0 {
-                    continue;
+    }
+
+    /// 觸發中測站所在的偵測框，每個框取最高震度級數。
+    fn box_levels(&self) -> HashMap<u32, u8> {
+        let mut levels: HashMap<u32, u8> = HashMap::new();
+        for station in &self.stations {
+            let Some(id) = station.box_id else {
+                continue;
+            };
+            let Some(raw) = self.reading.get(&station.id) else {
+                continue;
+            };
+            if !raw.is_alert() {
+                continue;
+            }
+            let level = level_from_float(raw.i);
+            let entry = levels.entry(id).or_insert(0);
+            if level > *entry {
+                *entry = level;
+            }
+        }
+        levels
+    }
+
+    /// 偵測框或 RTS 地震的替代波前（舊版 `box.js`、TREM-Lite `box.ts`）。
+    ///
+    /// 有觸發測站時才畫，每 500 毫秒閃一次：
+    /// - `rts.eq` 沒有地震 → 畫觸發測站所在偵測框的線框，顏色依框內最高震度；
+    /// - `rts.eq` 有地震 → 不畫框，改畫每場地震的 S 波前圓與震央小點。
+    fn paint_boxes(&self, painter: &egui::Painter, rect: Rect) {
+        let levels = self.box_levels();
+        if levels.is_empty() {
+            return;
+        }
+        let now = self.now_ms();
+        if !(now / 500).is_multiple_of(2) {
+            return;
+        }
+        if !self.rts_eq.is_empty() {
+            self.paint_eq_waves(painter, rect);
+            return;
+        }
+        for area in boxes::all() {
+            let Some(&level) = levels.get(&area.id) else {
+                continue;
+            };
+            if self
+                .board
+                .active()
+                .iter()
+                .any(|eew| self.box_swallowed(eew, area, now))
+            {
+                continue;
+            }
+            let points: Vec<Pos2> = area
+                .ring
+                .iter()
+                .map(|&[lon, lat]| self.view.to_screen(project(lon, lat), rect))
+                .collect();
+            painter.add(egui::Shape::closed_line(
+                points,
+                Stroke::new(2.0, theme::box_color(level)),
+            ));
+        }
+    }
+
+    /// EEW 的 S 波是否已完全吞沒一個偵測框（四個角都在波前之外）。
+    fn box_swallowed(&self, eew: &ActiveEew, area: &boxes::DetectionBox, now: u64) -> bool {
+        if eew.status == Status::Cancel {
+            return false;
+        }
+        let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
+        area.ring
+            .iter()
+            .take(4)
+            .all(|&[lon, lat]| wave.s > distance_km(eew.lat, eew.lon, lat, lon))
+    }
+
+    /// `rts.eq` 的 S 波前圓與震央小點 —— 比 EEW 的圓淡（透明度 0.6）。
+    fn paint_eq_waves(&self, painter: &egui::Painter, rect: Rect) {
+        let now = self.now_ms();
+        let mut levels = vec![0u8; self.rts_eq.len()];
+        for station in &self.stations {
+            let Some(raw) = self.reading.get(&station.id) else {
+                continue;
+            };
+            if !raw.is_alert() {
+                continue;
+            }
+            let level = level_from_float(raw.i);
+            let index = if self.rts_eq.len() == 1 {
+                0
+            } else {
+                let mut best = f64::INFINITY;
+                let mut nearest = 0;
+                for (n, eq) in self.rts_eq.iter().enumerate() {
+                    let km = distance_km(eq[0], eq[1], station.lat, station.lon);
+                    if km < best {
+                        best = km;
+                        nearest = n;
+                    }
                 }
-                let wave = self
-                    .travel
-                    .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
-                wavefront::paint_s_ring_at(
-                    painter,
-                    eq[0],
-                    eq[1],
-                    Status::Warn,
-                    &wave,
-                    self.view,
-                    rect,
+                nearest
+            };
+            if level > levels[index] {
+                levels[index] = level;
+            }
+        }
+        for (n, eq) in self.rts_eq.iter().enumerate() {
+            if eq[3] == 0.0 {
+                continue;
+            }
+            // 50 公里內有 EEW 就不畫 —— 那個預警自己的波前圓已經表示它了。
+            if self
+                .board
+                .active()
+                .iter()
+                .any(|eew| distance_km(eq[0], eq[1], eew.lat, eew.lon) <= 50.0)
+            {
+                continue;
+            }
+            let color = theme::box_color(levels[n]);
+            let center = self.view.to_screen(project(eq[1], eq[0]), rect);
+            if rect.expand(8.0).contains(center) {
+                painter.circle_filled(
+                    center,
+                    4.0,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 153),
                 );
             }
+            let wave = self
+                .travel
+                .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
+            wavefront::paint_s_ring_colored(
+                painter, eq[0], eq[1], &wave, self.view, rect, color, 0.6,
+            );
         }
     }
 
