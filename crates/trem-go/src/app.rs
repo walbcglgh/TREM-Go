@@ -380,7 +380,7 @@ impl TremGo {
                         } else {
                             self.reports.push(row);
                         }
-                        self.reports.sort_by(|a, b| b.time.cmp(&a.time));
+                        self.reports.sort_by_key(|a| std::cmp::Reverse(a.time));
                         self.report_details.insert(report.id.clone(), report);
                         self.revision += 1;
                     }
