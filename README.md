@@ -3,7 +3,7 @@
 以 Rust 重寫的臺灣即時地震監測桌面軟體。
 
 > [!IMPORTANT]
-> 開發中，尚未可用。
+> 早期開發階段（目前版本 v0.1.0），功能與設定可能變動。
 
 ## 這是什麼
 
@@ -142,8 +142,6 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/trem-go.key
 
 ## 目前限制
 
-- 自動更新網址指向 GitHub Releases；倉庫目前是私有的，`releases/latest/download/latest.json`
-  對未登入的用戶端會回 404，需將倉庫設為公開（或改用其他可公開讀取的網址）自動更新才會生效
 - 自動更新的簽章需要 Release workflow 的 `TAURI_SIGNING_PRIVATE_KEY` secret；公鑰已內建在
   `config.rs` 的 `UPDATE_PUBKEY`，換金鑰時要同步更新
 - LPGM（長週期地震動）圖層無法加入：TREM-Lite 使用的
