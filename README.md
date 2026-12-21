@@ -21,7 +21,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - RTS 測站音效（PGA／震度門檻）與地震報告明細（點選報告可看縣市震度並在地圖標出點位）
 - 地震報告重播（HTTP archive 每秒輪詢，最長 600 秒自動結束）
 - 子母畫面（主視窗隱藏或最小化時以置頂小視窗顯示預警）
-- 自動更新：背景下載、minisign 驗簽，安靜時自動重啟（下次啟動套用）
+- 自動更新：背景下載、minisign 驗簽（公鑰已內建）、安靜時自動重啟（下次啟動套用）
 - 報告明細：重播、報告網頁連結、複製摘要、縣市震度列表與地圖點位
 - ML 震度機率（TDN-IntensityCLF 分類器）顯示
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
@@ -66,7 +66,7 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 主視窗隱藏或最小化時，以子母畫面顯示預警（`behavior.show_pip`，預設開啟）
 - 背景檢查並下載更新（`update.enabled`，預設開啟）；下載完成後安靜時自動重啟
   （`update.auto_restart`），或在側欄點「更新已就緒」立即重啟。`update.pubkey`
-  需填入 minisign 公鑰（base64）才會下載；`update.endpoint` 預設為 GitHub Releases 的 `latest.json`
+  已內建專案公鑰（base64，空字串會回退到它）；`update.endpoint` 預設為 GitHub Releases 的 `latest.json`
 - 關閉視窗時縮到系統匣而不是結束（預設開啟）
 - 開機自動啟動（預設關閉）
 - 系統匣支援「顯示／隱藏」與「結束 TREM-Go」
@@ -122,13 +122,15 @@ cargo test --workspace
    `linux-x86_64` 三個平台的 `latest.json`
 4. 建立 GitHub Release 並上傳所有檔案
 
-首次使用前要設定一次金鑰（與 Tauri 相同）：
+專案的簽章公鑰已內建在 `crates/trem-go/src/config.rs` 的 `UPDATE_PUBKEY`，對應的私鑰
+已設為 GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY`。換金鑰或 fork 時才需要重新產生
+（與 Tauri 相同）：
 
 ```sh
 npx @tauri-apps/cli@2 signer generate -w ~/.tauri/trem-go.key
 ```
 
-- 輸出的**公鑰**（base64 字串）填進設定檔 `[update] pubkey`
+- 輸出的**公鑰**（base64 字串）填進 `config.rs` 的 `UPDATE_PUBKEY`（或設定檔 `[update] pubkey`）
 - `~/.tauri/trem-go.key` 的內容設為 GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY`
 - 若產生金鑰時設了密碼，再設 secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；沒設密碼可留空
 
@@ -140,8 +142,8 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/trem-go.key
 
 ## 目前限制
 
-- 自動更新需要 `latest.json` 與簽章，也就是 Release workflow 必須先設定好
-  `TAURI_SIGNING_PRIVATE_KEY` secret 與 `[update] pubkey`
+- 自動更新的簽章需要 Release workflow 的 `TAURI_SIGNING_PRIVATE_KEY` secret；公鑰已內建在
+  `config.rs` 的 `UPDATE_PUBKEY`，換金鑰時要同步更新
 - LPGM（長週期地震動）圖層無法加入：TREM-Lite 使用的
   `api-1.exptech.dev/api/v2/trem/lpgm/{unix_s}` 與舊版測站清單 `api/v1/trem/station`
   已下線（實測 `api-1.exptech.dev` 與 core 節點皆回 404），現行 API 沒有替代來源

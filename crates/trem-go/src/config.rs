@@ -48,6 +48,12 @@ pub struct BehaviorConfig {
     pub start_with_system: bool,
 }
 
+/// 自動更新用的 minisign 公鑰（base64）。
+///
+/// 對應 GitHub Actions 的 `TAURI_SIGNING_PRIVATE_KEY`。公鑰可以公開，
+/// 直接內建讓自動更新開箱可用；換金鑰時要同步更新這裡。
+pub const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZBQkYyMUM4RkJDQkRBQ0MKUldUTTJzdjd5Q0cvK2xuOHFmbmZpVTRJd0lxcFZITy90QWRIRXozeXJkQzhqRGNMTzZEaU9oMUIK";
+
 /// 自動更新設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,7 +64,7 @@ pub struct UpdateConfig {
     pub auto_restart: bool,
     /// 更新清單網址（Tauri updater 格式的 `latest.json`）。
     pub endpoint: String,
-    /// minisign 公鑰（base64）；空字串表示尚未設定，只檢查不下載。
+    /// minisign 公鑰（base64）；預設是內建的專案公鑰，空字串會回退到它。
     pub pubkey: String,
 }
 
@@ -103,7 +109,7 @@ impl Default for UpdateConfig {
             auto_restart: true,
             endpoint: "https://github.com/walbcglgh/TREM-Go/releases/latest/download/latest.json"
                 .to_string(),
-            pubkey: String::new(),
+            pubkey: UPDATE_PUBKEY.to_string(),
         }
     }
 }
@@ -131,8 +137,8 @@ impl Config {
             return Self::default();
         };
         match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str(&text) {
-                Ok(config) => config,
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(config) => config.fill_pubkey(),
                 Err(error) => {
                     log::warn!("設定檔解析失敗，改用預設值：{error}");
                     Self::default()
@@ -165,6 +171,15 @@ impl Config {
         std::fs::write(path, text)
     }
 
+    /// 舊設定檔可能把 `update.pubkey` 寫成空字串（以前的預設值）；
+    /// 公鑰是公開的，空的時候回退到內建公鑰。
+    fn fill_pubkey(mut self) -> Self {
+        if self.update.pubkey.trim().is_empty() {
+            self.update.pubkey = UPDATE_PUBKEY.to_string();
+        }
+        self
+    }
+
     /// 所在地的鄉鎮代碼。
     pub fn location_code(&self) -> Option<u32> {
         self.location
@@ -195,8 +210,14 @@ mod tests {
         assert!(config.update.enabled);
         assert!(config.update.auto_restart);
         assert!(config.update.endpoint.ends_with("/latest.json"));
-        assert!(config.update.pubkey.is_empty());
+        assert_eq!(config.update.pubkey, UPDATE_PUBKEY);
         assert_eq!(config.location_code(), Some(100));
+    }
+
+    #[test]
+    fn empty_pubkey_falls_back_to_builtin() {
+        let parsed: Config = toml::from_str("[update]\npubkey = ''\n").expect("應該能解析");
+        assert_eq!(parsed.fill_pubkey().update.pubkey, UPDATE_PUBKEY);
     }
 
     #[test]
