@@ -21,11 +21,12 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - RTS 測站音效（PGA／震度門檻）與地震報告明細（點選報告可看縣市震度並在地圖標出點位）
 - 地震報告重播（HTTP archive 每秒輪詢，最長 600 秒自動結束）
 - 子母畫面（主視窗隱藏或最小化時以置頂小視窗顯示預警）
+- 自動更新：背景下載、minisign 驗簽，安靜時自動重啟（下次啟動套用）
 - ML 震度機率（TDN-IntensityCLF 分類器）顯示
 - 舊版 Tauri 音效（含地震報告）、桌面通知、視窗焦點／置頂／閃爍行為
 - TOML 設定檔、日誌、單一實例、開機自啟、系統匣
 
-自動更新與 `box.json` 偵測框仍在 P5 排程中。
+`box.json` 偵測框已載入；自動更新的發佈流程（`latest.json` 與簽章）仍待建立。
 
 ## 進度
 
@@ -61,6 +62,9 @@ TREM-Go 從 [ExpTechTW/TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（�
 - 預警時閃爍視窗（可關）
 - 預警時暫時置頂（可關）
 - 主視窗隱藏或最小化時，以子母畫面顯示預警（`behavior.show_pip`，預設開啟）
+- 背景檢查並下載更新（`update.enabled`，預設開啟）；下載完成後安靜時自動重啟
+  （`update.auto_restart`），或在側欄點「更新已就緒」立即重啟。`update.pubkey`
+  需填入 minisign 公鑰（base64）才會下載；`update.endpoint` 預設為 GitHub Releases 的 `latest.json`
 - 關閉視窗時縮到系統匣而不是結束（預設開啟）
 - 開機自動啟動（預設關閉）
 - 系統匣支援「顯示／隱藏」與「結束 TREM-Go」
@@ -106,8 +110,9 @@ cargo test --workspace
 
 ## 目前限制
 
-- `box.json` 偵測框尚未載入（v1 RTS feed 已沒有伺服器端 box，目前只畫 `rts.eq` 的 S 波前圓）
-- 自動更新尚未完成
+- 自動更新需要自行在 GitHub Releases 提供 `latest.json` 與 minisign 簽章，並把公鑰填進設定檔；
+  專案尚未附發佈流程
+- RTS 地震的替代波前與偵測框已實作，LPGM（長週期地震動）圖層尚未加入
 
 ## 授權
 
