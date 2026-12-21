@@ -30,6 +30,7 @@ use trem_core::client::{Event, Mode};
 use trem_core::intensity::level_from_float;
 use trem_core::model::{CityIntensity, Report, ReportListItem, RtsStationRaw, StationRecord};
 use trem_core::replay::{self, ReplayClock};
+use trem_core::report;
 use trem_core::shake::{parse as parse_shake, ShakeReport};
 
 /// 右側面板的寬度。
@@ -1647,7 +1648,9 @@ impl TremGo {
             .as_ref()
             .is_some_and(|replay| replay.report_id == id);
         let level = row.int.or(row.trem).unwrap_or(0).min(9);
+        let (link_label, link_url) = report::web_url(&row.id, row.trem);
         let mut toggle = false;
+        let mut open: Option<String> = None;
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1674,6 +1677,9 @@ impl TremGo {
                 };
                 if pill_button(ui, label).clicked() {
                     toggle = true;
+                }
+                if pill_button(ui, link_label).clicked() {
+                    open = Some(link_url.clone());
                 }
                 if active {
                     ui.label(
@@ -1784,6 +1790,9 @@ impl TremGo {
                     }
                 });
         });
+        if let Some(url) = open {
+            self.ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
         if toggle {
             self.toggle_replay(&id);
         }
