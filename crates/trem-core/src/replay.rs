@@ -72,7 +72,7 @@ pub struct PollPlan {
 /// 第 `count` 次輪詢（從 1 起算）的抓取計畫。
 pub fn poll_plan(count: u64) -> PollPlan {
     PollPlan {
-        intensity: count % INTENSITY_EVERY == 0,
+        intensity: count.is_multiple_of(INTENSITY_EVERY),
     }
 }
 
