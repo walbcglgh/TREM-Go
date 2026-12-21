@@ -65,7 +65,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(theme::visuals());
-            cc.egui_ctx.style_mut(|style| {
+            cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
                 style
                     .text_styles
                     .insert(egui::TextStyle::Heading, theme::bold(18.0));
