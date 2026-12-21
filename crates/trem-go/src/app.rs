@@ -1678,7 +1678,7 @@ impl TremGo {
         let copied = self
             .copied_at
             .is_some_and(|at| self.now_ms().saturating_sub(at) < 1_500);
-        let summary = report_summary(&row, detail);
+        let summary = report_summary(row, detail);
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
