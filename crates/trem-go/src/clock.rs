@@ -21,6 +21,19 @@ pub fn format_millis(millis: u64) -> String {
     )
 }
 
+/// 把 epoch 毫秒格式化成 `MM/DD HH:MM`（UTC+8）—— 列表列用。
+pub fn format_short(millis: u64) -> String {
+    let seconds = (millis / 1000) as i64 + TAIPEI_OFFSET;
+    let days = seconds.div_euclid(86_400);
+    let time_of_day = seconds.rem_euclid(86_400);
+    let (_, month, day) = civil_from_days(days);
+    format!(
+        "{month:02}/{day:02} {:02}:{:02}",
+        time_of_day / 3600,
+        (time_of_day % 3600) / 60
+    )
+}
+
 /// 現在的 Unix 時間（毫秒）。
 pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -63,6 +76,12 @@ mod tests {
     fn formats_a_known_instant() {
         // 2024-02-13 07:58:09 UTC+8 = 2024-02-12 23:58:09 UTC
         assert_eq!(format_millis(1_707_782_289_000), "2024/02/13 07:58:09");
+    }
+
+    #[test]
+    fn formats_short_for_lists() {
+        assert_eq!(format_short(1_707_782_289_000), "02/13 07:58");
+        assert_eq!(format_short(0), "01/01 08:00");
     }
 
     #[test]

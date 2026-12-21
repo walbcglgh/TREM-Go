@@ -1,4 +1,4 @@
-//! 強震即時警報（`eq.eew.v1`）的生命週期。
+//! 強震即時警報的生命週期。
 //!
 //! 行為對齊 TREM-Lite 的 `features/data/data.ts`（`processEEWData`）：
 //!
@@ -27,7 +27,7 @@ const MEMORY_MS: u64 = 600_000;
 
 /// 預警的狀態。
 ///
-/// 現行 API（`eq.eew.v1`）用 `0 = 發布、1 = 警報、3 = 取消` ——
+/// 現行資料用 `0 = 發布、1 = 警報、3 = 取消` ——
 /// 與 Tauri 舊版 API 的 `2 = 取消` 不同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -208,7 +208,7 @@ impl EewBoard {
         self.active.get(index)
     }
 
-    /// 把一份 `eq.eew.v1` 快照套進來，回傳該處理的訊號（僅供測試用）。
+    /// 把一份警報快照套進來，回傳該處理的訊號（僅供測試用）。
     #[cfg(test)]
     pub fn apply(&mut self, snapshot: &[Eew], now: u64, towns: &[RegionTown]) -> Vec<Signal> {
         self.apply_with_ml(snapshot, now, towns, None)

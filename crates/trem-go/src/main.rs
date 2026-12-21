@@ -33,6 +33,7 @@ use std::sync::Arc;
 const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const NOTO_SANS_TC: &[u8] = include_bytes!("../assets/fonts/NotoSansTC.ttf");
+const NOTO_SANS_TC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansTC-Bold.ttf");
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -64,6 +65,20 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(theme::visuals());
+            cc.egui_ctx.style_mut(|style| {
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Heading, theme::bold(18.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Body, theme::body(14.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Button, theme::bold(13.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Small, theme::body(11.0));
+            });
             let app = app::TremGo::new(&cc.egui_ctx, config)?;
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -145,6 +160,10 @@ fn install_fonts(ctx: &egui::Context) {
         theme::FONT_NOTO.to_string(),
         Arc::new(FontData::from_static(NOTO_SANS_TC)),
     );
+    fonts.font_data.insert(
+        theme::FONT_NOTO_BOLD.to_string(),
+        Arc::new(FontData::from_static(NOTO_SANS_TC_BOLD)),
+    );
 
     // Lato 優先，Noto 當 fallback，最後才是 egui 內建字型。
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -156,7 +175,7 @@ fn install_fonts(ctx: &egui::Context) {
         FontFamily::Name(theme::FONT_LATO_BOLD.into()),
         vec![
             theme::FONT_LATO_BOLD.to_string(),
-            theme::FONT_NOTO.to_string(),
+            theme::FONT_NOTO_BOLD.to_string(),
         ],
     );
 

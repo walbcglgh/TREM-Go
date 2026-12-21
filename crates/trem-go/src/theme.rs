@@ -18,9 +18,9 @@ pub const SURFACE: Color32 = Color32::from_rgb(0x4d, 0x4d, 0x4d);
 /// 主要文字。
 pub const TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 /// 次要文字（時間、單位、說明）。
-pub const MUTED: Color32 = Color32::from_rgb(0xb0, 0xb0, 0xb0);
+pub const MUTED: Color32 = Color32::from_rgb(0xc2, 0xc2, 0xc2);
 /// 更弱的文字（編號、註記）。
-pub const FAINT: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
+pub const FAINT: Color32 = Color32::from_rgb(0x9e, 0x9e, 0x9e);
 
 /// 縣市邊界線。
 pub const BORDER: Color32 = Color32::from_rgb(0x6e, 0x6e, 0x6e);
@@ -35,8 +35,6 @@ pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
 pub const STATION: Color32 = Color32::from_rgb(0x00, 0x2b, 0xff);
 /// 沒在運作的測站。
 pub const STATION_OFF: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x6b);
-/// 選中測站的光環。
-pub const STATION_RING: Color32 = Color32::from_rgb(0x8f, 0xd3, 0xff);
 
 /// P 波波前圓（舊版 `#6bf`）。
 pub const WAVE_P: Color32 = Color32::from_rgb(0x66, 0xbb, 0xff);
@@ -152,13 +150,14 @@ pub const RADIUS_BADGE: CornerRadius = CornerRadius::same(10);
 pub const FONT_LATO: &str = "lato";
 pub const FONT_LATO_BOLD: &str = "lato-bold";
 pub const FONT_NOTO: &str = "noto-sans-tc";
+pub const FONT_NOTO_BOLD: &str = "noto-sans-tc-bold";
 
 /// 內文用 Lato（拉丁字母與數字），中文自動 fallback 到 Noto Sans TC。
 pub fn body(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// 粗體 —— 舊版的地名與標題用粗體。
+/// 粗體 —— 拉丁字母與數字用 Lato Bold，中文 fallback 到 Noto Sans TC Bold。
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FONT_LATO_BOLD.into()))
 }
@@ -174,7 +173,7 @@ pub fn visuals() -> Visuals {
     visuals.window_stroke = Stroke::NONE;
     visuals.window_corner_radius = RADIUS_CARD;
     visuals.selection.bg_fill = STATION.linear_multiply(0.6);
-    visuals.selection.stroke = Stroke::new(1.0, STATION_RING);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x8f, 0xd3, 0xff));
 
     // 舊版是扁平設計：所有狀態的陰影都關掉。
     for widget in [

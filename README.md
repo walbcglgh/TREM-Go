@@ -4,16 +4,17 @@
 資料邏輯與功能對齊 [TREM-Lite](https://github.com/ExpTechTW/TREM-Lite)。
 
 > [!NOTE]
-> 早期開發階段（目前版本 v0.1.1），功能與設定可能變動。
+> 早期開發階段（目前版本 v0.1.2），功能與設定可能變動。
 
 ## 功能
 
-- **即時資料**：新版 `/api/v1/sse` 四個 topic（`trem.rts.v1`、`trem.intensity.v1`、`eq.eew.v1`、`eq.report.v1`）
-- **強震即時警報**：只收 CWA、serial 遞增才更新、240 秒逾時、取消 60 秒結束、多場輪播
-- **地圖**：自繪向量地圖、測站震度、波前圓、S 波影響範圍、震央叉叉、偵測框、RTS 地震波前
+- **即時地震資訊**：測站即時震動、震度速報、強震即時警報、地震報告
+- **強震即時警報**：只收 CWA、報數遞增才更新、240 秒逾時、取消 60 秒結束、多場輪播
+- **地圖**：自繪向量地圖、測站震度、波前圓、S 波影響範圍、震央叉叉、偵測框、RTS 地震波前、所在地標記
 - **地震學運算**：P/S 走時表、衰減預估、ML 震度預估（TDN-IntensityGMM）、ML 震度機率（TDN-IntensityCLF）
 - **音效與通知**：舊版 Tauri 音效、RTS 測站音效（PGA／震度門檻）、桌面通知、視窗焦點／置頂／閃爍
 - **地震報告**：近期報告、明細、縣市震度與地圖點位、HTTP 重播（最長 600 秒）、網頁連結、複製摘要
+- **設定視窗**：所在地、即時地動資料測站、音效與視窗行為開關
 - **桌面整合**：子母畫面（PiP）、系統匣、開機自啟、單一實例
 - **自動更新**：`latest.json` + minisign 驗簽、背景下載、安靜時自動重啟
 - **headless CLI**：`trem-cli`
@@ -42,18 +43,21 @@ Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Prog
 | macOS | `~/Library/Application Support/TREM-Go/config.toml` |
 | Linux | `$XDG_CONFIG_HOME/TREM-Go/config.toml`（通常是 `~/.config/TREM-Go/config.toml`） |
 
-分成 `audio`、`behavior`、`location`、`update` 四節，常見設定：
+分成 `audio`、`behavior`、`location`、`update` 四節，也可以在程式內按左上角齒輪開啟設定視窗修改。常見設定：
 
 | 設定 | 說明 | 預設 |
 |---|---|---|
 | `audio.enabled` | 音效開關 | `true` |
 | `behavior.focus_window_when_eew` | 第一報自動聚焦視窗 | `true` |
+| `behavior.focus_map_when_eew` | 第一報自動把地圖移到受影響範圍 | `true` |
 | `behavior.flash_window_when_eew` | 預警時閃爍視窗 | `true` |
 | `behavior.always_on_top_when_eew` | 預警時暫時置頂 | `false` |
+| `behavior.always_on_top` | 視窗總是置頂 | `false` |
 | `behavior.show_pip` | 主視窗隱藏或最小化時以子母畫面顯示預警 | `true` |
 | `behavior.close_to_tray` | 關閉視窗時縮到系統匣 | `true` |
 | `behavior.start_with_system` | 開機自動啟動 | `false` |
-| `location.area` | 所在地鄉鎮代碼（`region.json`）；空字串關閉所在地預估卡 | `100`（臺北市中正區） |
+| `location.area` | 所在地鄉鎮代碼（`region.json`）；空字串關閉所在地標記與預估卡 | `100`（臺北市中正區） |
+| `location.station` | 即時地動資料測站 ID；空字串不顯示該卡片 | 空字串 |
 | `update.enabled` | 背景檢查並下載更新 | `true` |
 | `update.auto_restart` | 下載完成後安靜時自動重啟 | `true` |
 | `update.endpoint` | 更新清單網址（`latest.json`） | GitHub Releases |
@@ -63,7 +67,7 @@ Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Prog
 
 | crate | 用途 |
 |---|---|
-| `trem-core` | 資料層：SSE 串流、API 客戶端、震度換算、地震學工具（不含 UI 依賴） |
+| `trem-core` | 資料層：即時資料串流、震度換算、地震學工具（不含 UI 依賴） |
 | `trem-cli` | headless CLI |
 | `trem-go` | egui/eframe 桌面程式 |
 
@@ -77,7 +81,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-另有 live API smoke job 直接連線新版 SSE，確認四個 topic 可正常解碼。
+另有 live smoke job 直接連線資料服務，確認即時串流可正常解碼。
 
 發佈新版本：改 `Cargo.toml` 的 `workspace.package.version` → commit → 推 `v*` 標籤。
 [`.github/workflows/release.yml`](.github/workflows/release.yml) 會建置三平台、簽章、產生 `latest.json` 並發佈 GitHub Release；
@@ -90,7 +94,7 @@ Windows 另以 Inno Setup（[`packaging/windows/trem-go.iss`](packaging/windows/
 
 **資料來源：ExpTech Studio TREM（<https://exptech.dev>）**
 
-API 以[官方文件](https://exptech.dev/docs/api/start)與 TREM-Lite 最新版實作為準，不使用舊版 API。
+資料來源與格式以[官方文件](https://exptech.dev/docs/api/start)與 TREM-Lite 最新版實作為準。
 
 - 本專案為非官方軟體，顯示的資訊**以中央氣象署發布為準**
 - TREM-net 資料**不可商用**；商業使用需另行向 ExpTech 申請
@@ -107,7 +111,7 @@ API 以[官方文件](https://exptech.dev/docs/api/start)與 TREM-Lite 最新版
 
 ## 目前限制
 
-- LPGM（長週期地震動）圖層無法加入：TREM-Lite 使用的 `api-1.exptech.dev/api/v2/trem/lpgm/{unix_s}` 與舊版測站清單 `api/v1/trem/station` 已下線（實測 `api-1.exptech.dev` 與 core 節點皆回 404），現行 API 沒有替代來源
+- LPGM（長週期地震動）圖層無法加入：資料服務已下線相關端點，現行介面沒有替代來源
 - 僅提供 HTTP 重播；TREM-Lite 的資料夾重播（讀取本機影格檔）未實作
 - 自動更新僅支援 Linux x86_64、Windows x86_64 與 macOS arm64
 - macOS 沒有 `.dmg` 安裝程式，執行檔未簽章（沒有 Apple 開發者憑證），首次開啟需手動允許

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/trem-core", "crates/trem-cli", "crates/trem-go"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 # egui / eframe 0.38 整個家族都要求 1.95 以上，宣告低於它們沒有意義。
 rust-version = "1.95"
@@ -39,7 +39,10 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 # eframe 只 re-export egui，程式碼裡直接寫 `use egui::…` 還是要自己宣告依賴。
 # 版本與 features 必須跟 eframe 對齊，否則會有兩份 egui 型別互不相容。
-egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "monochrome_emoji_fonts",
+] }
 # 音效播放（cpal）。開 playback、wav 與 mp3 —— 舊版與 RTS 音效都用得到。
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "mp3"] }
 # 桌面通知（Linux zbus / macOS / Windows 各自的原生 API）。
