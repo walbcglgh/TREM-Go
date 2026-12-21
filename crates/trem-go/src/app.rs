@@ -19,6 +19,7 @@ use crate::rts_audio::RtsAudio;
 use crate::theme;
 use crate::travel::TravelTable;
 use crate::tray::{Tray, TrayAction};
+use crate::update::{self, UpdateEvent};
 use crate::wavefront;
 use egui::{
     pos2, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText,
@@ -178,6 +179,12 @@ pub struct TremGo {
     pip_dismissed_for: Option<String>,
     /// 進行中的地震報告重播（沒有就是即時模式）。
     replay: Option<ReplayUi>,
+    /// 背景更新器。
+    updater: update::Updater,
+    /// 已下載完成、等待重新啟動的更新版本。
+    update_staged: Option<String>,
+    /// 最後一個資料事件的時間（毫秒）—— 判斷更新重啟的安靜時段。
+    last_event_ms: u64,
     show_legend: bool,
 }
 
@@ -210,6 +217,10 @@ impl TremGo {
 
         let wake = ctx.clone();
         let feed = Feed::spawn(move || wake.request_repaint());
+        let updater = update::Updater::spawn(config.update.clone(), {
+            let wake = ctx.clone();
+            move || wake.request_repaint()
+        });
 
         Ok(Self {
             ctx: ctx.clone(),
@@ -247,6 +258,9 @@ impl TremGo {
             pip_open: false,
             pip_dismissed_for: None,
             replay: None,
+            updater,
+            update_staged: None,
+            last_event_ms: clock::now_millis(),
             show_legend: true,
         })
     }
@@ -317,10 +331,28 @@ impl TremGo {
                 FeedMessage::Failed { what, reason } => {
                     self.notice = Some(format!("{what}載入失敗：{reason}"));
                 }
-                FeedMessage::Event(event) => self.on_event(event),
-                FeedMessage::Shake(report) => self.apply_shake(report),
+                FeedMessage::Event(event) => {
+                    self.last_event_ms = clock::now_millis();
+                    self.on_event(event);
+                }
+                FeedMessage::Shake(report) => {
+                    self.last_event_ms = clock::now_millis();
+                    self.apply_shake(report);
+                }
                 FeedMessage::ReplayEnded { report_id, expired } => {
                     self.on_replay_ended(&report_id, expired);
+                }
+            }
+        }
+        for event in self.updater.drain() {
+            match event {
+                UpdateEvent::Downloading { version } => {
+                    self.notice = Some(format!("發現新版本 {version}，背景下載中…"));
+                }
+                UpdateEvent::Staged { version } => {
+                    self.notice = Some(format!("更新 {version} 已下載，下次啟動時套用"));
+                    self.update_staged = Some(version);
+                    self.last_event_ms = clock::now_millis();
                 }
             }
         }
@@ -416,6 +448,27 @@ impl TremGo {
         self.leave_replay();
         if expired {
             self.notice = Some("重播已滿 600 秒，自動結束".to_string());
+        }
+    }
+
+    /// 更新重啟的安靜時段：沒有預警、測站觸發、重播，且最後事件已過 5 分鐘。
+    fn update_quiet(&self) -> bool {
+        self.replay.is_none()
+            && self.board.active().is_empty()
+            && !self.reading.values().any(RtsStationRaw::is_alert)
+            && clock::now_millis().saturating_sub(self.last_event_ms) > update::QUIET_MS
+    }
+
+    /// 更新已就緒且安靜時自動重新啟動（TREM-Lite `update.ts`）。
+    fn check_update_restart(&mut self) {
+        if self.update_staged.is_none() || !self.config.update.auto_restart {
+            return;
+        }
+        self.ctx
+            .request_repaint_after(std::time::Duration::from_secs(1));
+        if self.update_quiet() {
+            log::info!("沒有預警與重播，重新啟動以套用更新");
+            update::restart();
         }
     }
 
@@ -1347,6 +1400,16 @@ impl TremGo {
                     if stop_replay {
                         self.stop_replay();
                     }
+                    let mut restart = false;
+                    if let Some(version) = self.update_staged.as_deref() {
+                        if update_pill(ui, version).clicked() {
+                            restart = true;
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if restart {
+                        update::restart();
+                    }
                     ui.add_space(10.0);
                     self.eew_card(ui);
                     // 舊版把所在地預估卡放在資訊卡下面，一場預警一張。
@@ -1998,6 +2061,7 @@ impl eframe::App for TremGo {
         self.notice_bar(&ctx);
         self.town_tooltip(&ctx);
         self.show_pip();
+        self.check_update_restart();
     }
 }
 
@@ -2450,6 +2514,25 @@ fn replay_pill(ui: &mut Ui, elapsed_secs: u64) -> Response {
         Align2::LEFT_CENTER,
         format!("重播中 {elapsed_secs} / 600 秒（點擊停止）"),
         theme::body(14.0),
+        theme::BLACK,
+    );
+    response
+}
+
+/// 更新已就緒的提示膠囊 —— 點擊立即重新啟動。
+fn update_pill(ui: &mut Ui, version: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 32.0), Sense::click());
+    let fill = if response.hovered() {
+        theme::BOX[0]
+    } else {
+        theme::BOX[0].linear_multiply(0.8)
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
+    ui.painter().text(
+        pos2(rect.min.x + 16.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("更新 {version} 已就緒，點擊重啟"),
+        theme::body(13.0),
         theme::BLACK,
     );
     response

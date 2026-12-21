@@ -13,6 +13,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub behavior: BehaviorConfig,
     pub location: LocationConfig,
+    pub update: UpdateConfig,
 }
 
 /// 音效設定。
@@ -47,6 +48,20 @@ pub struct BehaviorConfig {
     pub start_with_system: bool,
 }
 
+/// 自動更新設定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// 背景檢查並下載更新。
+    pub enabled: bool,
+    /// 下載完成後，安靜時自動重新啟動以套用更新。
+    pub auto_restart: bool,
+    /// 更新清單網址（Tauri updater 格式的 `latest.json`）。
+    pub endpoint: String,
+    /// minisign 公鑰（base64）；空字串表示尚未設定，只檢查不下載。
+    pub pubkey: String,
+}
+
 /// 所在地設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +92,18 @@ impl Default for BehaviorConfig {
             show_pip: true,
             close_to_tray: true,
             start_with_system: false,
+        }
+    }
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_restart: true,
+            endpoint: "https://github.com/walbcglgh/TREM-Go/releases/latest/download/latest.json"
+                .to_string(),
+            pubkey: String::new(),
         }
     }
 }
@@ -165,6 +192,10 @@ mod tests {
         assert!(config.behavior.show_pip);
         assert!(config.behavior.close_to_tray);
         assert!(!config.behavior.start_with_system);
+        assert!(config.update.enabled);
+        assert!(config.update.auto_restart);
+        assert!(config.update.endpoint.ends_with("/latest.json"));
+        assert!(config.update.pubkey.is_empty());
         assert_eq!(config.location_code(), Some(100));
     }
 

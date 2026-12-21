@@ -22,6 +22,7 @@ mod theme;
 mod travel;
 mod tray;
 mod triangulate;
+mod update;
 mod wavefront;
 
 use auto_launch::{AutoLaunchBuilder, LinuxLaunchMode, MacOSLaunchMode, WindowsEnableMode};
@@ -51,6 +52,8 @@ fn main() -> eframe::Result<()> {
     }
 
     let config = config::Config::load();
+    // 上次背景下載的更新在這次啟動時先套用（驗簽、換執行檔）。
+    update::apply_staged(&config.update);
     apply_autostart(config.behavior.start_with_system);
 
     let options = eframe::NativeOptions {

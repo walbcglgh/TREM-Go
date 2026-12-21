@@ -55,4 +55,7 @@ env_logger = "0.11"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 # 純 Rust ONNX 推理 —— 不需要在 CI 下載 ONNX Runtime 原生程式庫。
 tract-onnx = "0.23.12"
+# 自動更新：版本比較與 minisign 簽章驗證（與 TREM-Lite 相同的簽章格式）。
+semver = "1"
+minisign-verify = "0.2"
 clap = { version = "4", features = ["derive"] }
