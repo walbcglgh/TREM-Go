@@ -24,6 +24,7 @@ OutputDir=..\..\dist
 OutputBaseFilename=TREM-Go-{#AppVersion}-windows-x86_64-setup
 Compression=lzma2
 SolidCompression=yes
+SetupIconFile=..\..\crates\trem-go\assets\logo.ico
 WizardStyle=modern
 UninstallDisplayName=TREM-Go
 UninstallDisplayIcon={app}\trem-go.exe

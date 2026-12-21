@@ -332,7 +332,10 @@ impl TremGo {
         );
         // 縣市資料含東沙島（北緯 10°），直接拿它的 bounds 會把台灣本島縮成一小點。
         // 用本島的經緯度範圍（含澎湖），投影成平面座標再 fit。
-        let island = Rect::from_min_max(project(119.3, 26.4), project(122.2, 21.8));
+        let island = Rect::from_min_max(
+            project(119.3, 26.4).to_pos2(),
+            project(122.2, 21.8).to_pos2(),
+        );
         self.view.fit(island, visible, 16.0);
     }
 

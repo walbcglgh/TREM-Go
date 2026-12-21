@@ -34,6 +34,7 @@ const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const NOTO_SANS_TC: &[u8] = include_bytes!("../assets/fonts/NotoSansTC.ttf");
 const NOTO_SANS_TC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansTC-Bold.ttf");
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -50,10 +51,13 @@ fn main() -> eframe::Result<()> {
     update::apply_staged(&config.update);
     apply_autostart(config.behavior.start_with_system);
 
+    // 與 SVG 標誌同款的視窗／工作列圖示。
+    let icon = eframe::icon_data::from_png_bytes(LOGO_PNG).expect("內建圖示解碼失敗");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TREM-Go")
             .with_app_id("dev.exptech.trem-go")
+            .with_icon(icon)
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
