@@ -7,6 +7,7 @@
 
 mod app;
 mod audio;
+mod clf;
 mod clock;
 mod config;
 mod eew;
@@ -15,6 +16,7 @@ mod feed;
 mod geo;
 mod map;
 mod ml;
+mod rts_audio;
 mod theme;
 mod travel;
 mod tray;

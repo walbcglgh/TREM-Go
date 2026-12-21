@@ -152,10 +152,32 @@ pub fn paint_s_ring_at(
 
 /// 震央的叉叉 —— 白框紅心，與舊版 `CrossMarker` 一樣。
 pub fn paint_cross(painter: &Painter, eew: &ActiveEew, view: MapView, rect: Rect, visible: bool) {
+    let (outline, inner) = if eew.status == Status::Cancel {
+        (theme::FAINT.linear_multiply(0.6), theme::MUTED)
+    } else {
+        (theme::TEXT, theme::WAVE_S_ALERT)
+    };
+    paint_cross_at(
+        painter, eew.lat, eew.lon, view, rect, visible, outline, inner,
+    );
+}
+
+/// 任意座標的叉叉（地震報告的震央用）。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cross_at(
+    painter: &Painter,
+    lat: f64,
+    lon: f64,
+    view: MapView,
+    rect: Rect,
+    visible: bool,
+    outline: Color32,
+    inner: Color32,
+) {
     if !visible {
         return;
     }
-    let center = view.to_screen(project(eew.lon, eew.lat), rect);
+    let center = view.to_screen(project(lon, lat), rect);
     if !rect.expand(64.0).contains(center) {
         return;
     }
@@ -167,11 +189,6 @@ pub fn paint_cross(painter: &Painter, eew: &ActiveEew, view: MapView, rect: Rect
     let c = Pos2::new(center.x + half, center.y - half);
     let d = Pos2::new(center.x - half, center.y + half);
     let width = (size * 0.26).clamp(3.0, 10.0);
-    let (outline, inner) = if eew.status == Status::Cancel {
-        (theme::FAINT.linear_multiply(0.6), theme::MUTED)
-    } else {
-        (theme::TEXT, theme::WAVE_S_ALERT)
-    };
     painter.line_segment([a, b], Stroke::new(width + 3.0, outline));
     painter.line_segment([c, d], Stroke::new(width + 3.0, outline));
     painter.line_segment([a, b], Stroke::new(width, inner));

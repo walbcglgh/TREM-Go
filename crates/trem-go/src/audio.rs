@@ -15,6 +15,12 @@ const CWA_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/cwa.wav");
 const UPDATE_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/update.wav");
 const CANCEL_WAV: &[u8] = include_bytes!("../assets/audio/cancel.wav");
 const REPORT_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/report.wav");
+// RTS 測站音效 —— 對齊 TREM-Lite `packages/core/static/audio/*.mp3`。
+const PGA1_MP3: &[u8] = include_bytes!("../assets/audio/rts/PGA1.mp3");
+const PGA2_MP3: &[u8] = include_bytes!("../assets/audio/rts/PGA2.mp3");
+const SHINDO0_MP3: &[u8] = include_bytes!("../assets/audio/rts/SHINDO0.mp3");
+const SHINDO1_MP3: &[u8] = include_bytes!("../assets/audio/rts/SHINDO1.mp3");
+const SHINDO2_MP3: &[u8] = include_bytes!("../assets/audio/rts/SHINDO2.mp3");
 
 /// 可以播放的音效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +33,16 @@ pub enum Clip {
     Cancel,
     /// 地震報告。
     Report,
+    /// RTS：PGA 超過 8 gal。
+    Pga1,
+    /// RTS：PGA 超過 200 gal。
+    Pga2,
+    /// RTS：震度超過 0 級。
+    Shindo0,
+    /// RTS：震度超過 1 級。
+    Shindo1,
+    /// RTS：震度超過 3 級。
+    Shindo2,
 }
 
 impl Clip {
@@ -36,6 +52,11 @@ impl Clip {
             Self::Update => UPDATE_WAV,
             Self::Cancel => CANCEL_WAV,
             Self::Report => REPORT_WAV,
+            Self::Pga1 => PGA1_MP3,
+            Self::Pga2 => PGA2_MP3,
+            Self::Shindo0 => SHINDO0_MP3,
+            Self::Shindo1 => SHINDO1_MP3,
+            Self::Shindo2 => SHINDO2_MP3,
         }
     }
 
@@ -90,7 +111,17 @@ mod tests {
 
     #[test]
     fn every_clip_decodes() {
-        for clip in [Clip::Cwa, Clip::Update, Clip::Cancel, Clip::Report] {
+        for clip in [
+            Clip::Cwa,
+            Clip::Update,
+            Clip::Cancel,
+            Clip::Report,
+            Clip::Pga1,
+            Clip::Pga2,
+            Clip::Shindo0,
+            Clip::Shindo1,
+            Clip::Shindo2,
+        ] {
             assert!(
                 Decoder::try_from(Cursor::new(clip.bytes())).is_ok(),
                 "{clip:?} 應該要能解碼"
@@ -104,5 +135,10 @@ mod tests {
         assert_eq!(Clip::Cwa.volume(), 1.0);
         assert_eq!(Clip::Cancel.volume(), 1.0);
         assert_eq!(Clip::Report.volume(), 1.0);
+        assert_eq!(Clip::Pga1.volume(), 1.0);
+        assert_eq!(Clip::Pga2.volume(), 1.0);
+        assert_eq!(Clip::Shindo0.volume(), 1.0);
+        assert_eq!(Clip::Shindo1.volume(), 1.0);
+        assert_eq!(Clip::Shindo2.volume(), 1.0);
     }
 }

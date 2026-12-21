@@ -5,6 +5,7 @@
 //! 這裡用 egui 的 `CentralPanel` 畫地圖、`Area` 疊浮動層，重現同一個版面。
 
 use crate::audio::{Audio, Clip};
+use crate::clf::ClfModel;
 use crate::clock;
 use crate::config::Config;
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
@@ -13,6 +14,7 @@ use crate::feed::{Feed, FeedMessage};
 use crate::geo::{project, region_names, region_towns, MapView, RegionTown};
 use crate::map::{Map, MapStyle, TOWN_ZOOM_THRESHOLD};
 use crate::ml::MlModel;
+use crate::rts_audio::RtsAudio;
 use crate::theme;
 use crate::travel::TravelTable;
 use crate::tray::{Tray, TrayAction};
@@ -24,7 +26,7 @@ use egui::{
 use std::collections::HashMap;
 use trem_core::client::{Event, Mode};
 use trem_core::intensity::level_from_float;
-use trem_core::model::{ReportListItem, RtsStationRaw, StationRecord};
+use trem_core::model::{CityIntensity, Report, ReportListItem, RtsStationRaw, StationRecord};
 use trem_core::shake::{parse as parse_shake, ShakeReport};
 
 /// 右側面板的寬度。
@@ -115,14 +117,24 @@ pub struct TremGo {
     travel: TravelTable,
     /// ML 震度預估模型；載入失敗時為 `None`，會退回舊版衰減式。
     ml: Option<MlModel>,
+    /// ML 震度分類器（CLF）；載入失敗時為 `None`。
+    clf: Option<ClfModel>,
+    /// 目前 EEW 的所在地 10 類震度機率：`(eew id, serial, 機率)`。
+    clf_probs: Option<(String, u32, [f32; 10])>,
     /// 生效中的強震即時警報。
     board: EewBoard,
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
+    /// RTS 測站音效狀態機（PGA／震度門檻）。
+    rts_audio: RtsAudio,
     /// RTS 自行追蹤中的地震 `[lat, lon, depth_km, origin_s]`。
     rts_eq: Vec<[f64; 4]>,
     reports: Vec<ReportListItem>,
+    /// `eq.report.v1` 收到的報告明細，鍵為報告編號。
+    report_details: HashMap<String, Report>,
+    /// 使用者在報告列表選中的報告編號。
+    selected_report: Option<String>,
     /// 最新的震度速報（收到更新報數才覆蓋）。
     shake: Option<ShakeReport>,
     connection: Connection,
@@ -163,6 +175,14 @@ impl TremGo {
                 (None, Some(format!("ML 模型載入失敗：{error}")))
             }
         };
+        // CLF 只用來算所在地的機率，batch 固定 1。
+        let clf = match ClfModel::new(1) {
+            Ok(model) => Some(model),
+            Err(error) => {
+                log::warn!("CLF 模型不可用：{error}");
+                None
+            }
+        };
         if config.behavior.always_on_top {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
@@ -181,11 +201,16 @@ impl TremGo {
             towns,
             travel,
             ml,
+            clf,
+            clf_probs: None,
             board: EewBoard::default(),
             stations: Vec::new(),
             reading: HashMap::new(),
+            rts_audio: RtsAudio::default(),
             rts_eq: Vec::new(),
             reports: Vec::new(),
+            report_details: HashMap::new(),
+            selected_report: None,
             shake: None,
             connection: Connection::Connecting,
             selected: None,
@@ -289,6 +314,13 @@ impl TremGo {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Rts(frame) => {
+                let alert = frame.stations.values().any(RtsStationRaw::is_alert);
+                let signals = self.rts_audio.apply(&frame.stations, alert);
+                if self.config.audio.enabled {
+                    for signal in signals {
+                        self.audio.play(signal.clip());
+                    }
+                }
                 self.reading = frame.stations;
                 self.rts_eq = frame.eq;
                 self.revision += 1;
@@ -301,6 +333,7 @@ impl TremGo {
                     self.ml.as_ref(),
                 );
                 self.handle_signals(signals);
+                self.refresh_clf();
                 self.revision += 1;
             }
             Event::IntensityXml(xml) => match parse_shake(&xml) {
@@ -316,9 +349,36 @@ impl TremGo {
                 }
                 Err(error) => log::warn!("震度速報解析失敗：{error}"),
             },
-            Event::Report(_) => {
+            Event::Report(message) => {
                 if self.config.audio.enabled {
                     self.audio.play(Clip::Report);
+                }
+                match serde_json::from_value::<Report>(message.data) {
+                    Ok(report) => {
+                        let row = ReportListItem {
+                            id: report.id.clone(),
+                            lat: report.lat,
+                            lon: report.lon,
+                            depth: report.depth,
+                            loc: report.loc.clone(),
+                            mag: report.mag,
+                            time: report.time,
+                            int: report.list.values().map(|city| city.int).max(),
+                            trem: report.trem,
+                            md5: None,
+                        };
+                        if let Some(existing) =
+                            self.reports.iter_mut().find(|item| item.id == row.id)
+                        {
+                            *existing = row;
+                        } else {
+                            self.reports.push(row);
+                        }
+                        self.reports.sort_by(|a, b| b.time.cmp(&a.time));
+                        self.report_details.insert(report.id.clone(), report);
+                        self.revision += 1;
+                    }
+                    Err(error) => log::warn!("地震報告解析失敗：{error}"),
                 }
             }
             Event::Info(_) | Event::Ping(_) => {}
@@ -401,6 +461,7 @@ impl TremGo {
                 }
                 Signal::End => {
                     if self.board.active().is_empty() {
+                        self.clf_probs = None;
                         self.ctx
                             .send_viewport_cmd(ViewportCommand::RequestUserAttention(
                                 UserAttentionType::Reset,
@@ -505,6 +566,7 @@ impl TremGo {
 
         self.paint_waves(&painter, rect);
         self.paint_stations(&painter, rect);
+        self.paint_report(&painter, rect);
     }
 
     /// S 波的徑向漸層（底圖之前）。
@@ -681,7 +743,95 @@ impl TremGo {
         }
     }
 
+    /// 選中地震報告的震央叉叉與鄉鎮震度點（沒有 EEW 時才畫）。
+    fn paint_report(&self, painter: &egui::Painter, rect: Rect) {
+        if !self.board.active().is_empty() {
+            return;
+        }
+        let Some(id) = self.selected_report.as_deref() else {
+            return;
+        };
+        let Some(report) = self.report_details.get(id) else {
+            return;
+        };
+        for city in report.list.values() {
+            for town in city.town.values() {
+                if town.int == 0 {
+                    continue;
+                }
+                let center = self.view.to_screen(project(town.lon, town.lat), rect);
+                if !rect.contains(center) {
+                    continue;
+                }
+                let level = town.int.min(9);
+                painter.circle_filled(center, 8.0, theme::INTENSITY[level as usize]);
+                painter.circle_stroke(center, 8.0, Stroke::new(2.0, theme::TEXT));
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    theme::intensity_label(level),
+                    theme::bold(13.0),
+                    theme::intensity_text_color(level),
+                );
+            }
+        }
+        wavefront::paint_cross_at(
+            painter,
+            report.lat,
+            report.lon,
+            self.view,
+            rect,
+            true,
+            theme::TEXT,
+            theme::WAVE_S_ALERT,
+        );
+    }
+
     // ---- 右側面板 ----------------------------------------------------------
+
+    /// 重新計算目前 EEW 在所在地的 10 類震度機率（只在 id／報數變動時推理）。
+    fn refresh_clf(&mut self) {
+        let Some(code) = self.config.location_code() else {
+            self.clf_probs = None;
+            return;
+        };
+        let Some(eew) = self.board.current(clock::now_millis()) else {
+            self.clf_probs = None;
+            return;
+        };
+        if self
+            .clf_probs
+            .as_ref()
+            .is_some_and(|(id, serial, _)| *id == eew.id && *serial == eew.serial)
+        {
+            return;
+        }
+        let Some(clf) = self.clf.as_ref() else {
+            self.clf_probs = None;
+            return;
+        };
+        let Some(town) = self.towns.iter().find(|town| town.code == code) else {
+            self.clf_probs = None;
+            return;
+        };
+        let point = [RegionTown {
+            code: town.code,
+            lat: town.lat,
+            lon: town.lon,
+            site: town.site,
+        }];
+        match clf.probabilities(eew.lat, eew.lon, eew.mag, eew.depth, &point) {
+            Ok(map) => {
+                if let Some(probs) = map.get(&code) {
+                    self.clf_probs = Some((eew.id.clone(), eew.serial, *probs));
+                }
+            }
+            Err(error) => {
+                log::warn!("CLF 推論失敗：{error}");
+                self.clf_probs = None;
+            }
+        }
+    }
 
     /// 所在地的預估震度與 P/S 波倒數（舊版 `calculateLocalExpectedWaveTime`）。
     fn local_estimate(&self, eew: &ActiveEew, now: u64) -> Option<LocalEstimate> {
@@ -971,6 +1121,10 @@ impl TremGo {
                             wave_timer_card(ui, &estimate, index + 1);
                         }
                     }
+                    if !self.board.active().is_empty() && self.clf_probs.is_some() {
+                        ui.add_space(4.0);
+                        self.clf_card(ui);
+                    }
                     // 有預警時先讓位給資訊卡，跟舊版一樣。
                     if self.board.active().is_empty() {
                         ui.add_space(10.0);
@@ -979,11 +1133,87 @@ impl TremGo {
                             ui.add_space(10.0);
                         }
                         self.reports_card(ui);
+                        self.report_detail_card(ui);
                     }
                     ui.add_space(10.0);
                     self.station_card(ui);
                 });
             });
+    }
+
+    /// 「ML 震度機率」卡片 —— 顯示所在地的 10 類震度機率（CLF 模型）。
+    fn clf_card(&self, ui: &mut Ui) {
+        let Some((_, _, probs)) = self.clf_probs.as_ref() else {
+            return;
+        };
+        let place = self
+            .config
+            .location_code()
+            .and_then(|code| self.names.get(&code))
+            .map(|(county, town)| format!("{county}{town}"))
+            .unwrap_or_default();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ML 震度機率")
+                        .font(theme::body(15.0))
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(place.as_str())
+                            .font(theme::body(12.0))
+                            .color(theme::MUTED),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            // 10 級機率堆疊條。
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+            let painter = ui.painter().with_clip_rect(rect);
+            let mut x = rect.min.x;
+            for (level, probability) in probs.iter().enumerate() {
+                let segment = width * probability.clamp(0.0, 1.0);
+                if segment <= 0.0 {
+                    continue;
+                }
+                let piece =
+                    Rect::from_min_size(pos2(x, rect.min.y), Vec2::new(segment, rect.height()));
+                painter.rect_filled(piece, CornerRadius::same(2), theme::INTENSITY[level]);
+                x += segment;
+            }
+
+            ui.add_space(8.0);
+            let mut ranked: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (level, probability) in ranked.iter().take(3) {
+                    let level = *level as u8;
+                    let (chip, _) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        chip,
+                        CornerRadius::same(5),
+                        theme::INTENSITY[level as usize],
+                    );
+                    ui.painter().text(
+                        chip.center(),
+                        Align2::CENTER_CENTER,
+                        theme::intensity_label(level),
+                        theme::bold(12.0),
+                        theme::intensity_text_color(level),
+                    );
+                    ui.label(
+                        RichText::new(format!("{:.0}%", *probability * 100.0))
+                            .font(theme::body(12.0))
+                            .color(theme::TEXT),
+                    );
+                    ui.add_space(4.0);
+                }
+            });
+        });
     }
 
     /// 「震度速報」卡片 —— 收到 `trem.intensity.v1` 時顯示。
@@ -1050,7 +1280,8 @@ impl TremGo {
     }
 
     /// 「近期地震報告」卡片。
-    fn reports_card(&self, ui: &mut Ui) {
+    fn reports_card(&mut self, ui: &mut Ui) {
+        let mut clicked: Option<String> = None;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1078,8 +1309,147 @@ impl TremGo {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for item in self.reports.iter().take(12) {
-                        report_row(ui, item);
+                        let selected = self.selected_report.as_deref() == Some(item.id.as_str());
+                        if report_row(ui, item, selected).clicked() {
+                            clicked = Some(item.id.clone());
+                        }
                         ui.add_space(6.0);
+                    }
+                });
+        });
+        if let Some(id) = clicked {
+            if self.selected_report.as_deref() == Some(id.as_str()) {
+                self.selected_report = None;
+            } else {
+                self.selected_report = Some(id);
+            }
+        }
+    }
+
+    /// 選中報告的明細卡片 —— 位置、規模、深度、時間與各縣市震度。
+    fn report_detail_card(&self, ui: &mut Ui) {
+        let Some(id) = self.selected_report.as_deref() else {
+            return;
+        };
+        let Some(row) = self.reports.iter().find(|item| item.id == id) else {
+            return;
+        };
+        let detail = self.report_details.get(id);
+        let level = row.int.or(row.trem).unwrap_or(0).min(9);
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("地震報告 {}", row.id))
+                        .font(theme::body(15.0))
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("再點列表可取消")
+                            .font(theme::body(11.0))
+                            .color(theme::FAINT),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                ui.painter().rect_filled(
+                    badge,
+                    theme::RADIUS_BADGE,
+                    theme::INTENSITY[level as usize],
+                );
+                ui.painter().text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    theme::intensity_label(level),
+                    theme::bold(24.0),
+                    theme::intensity_text_color(level),
+                );
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(row.loc.as_str())
+                            .font(theme::bold(16.0))
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "M{:.1} · {:.1} km · {}",
+                            row.mag,
+                            row.depth,
+                            clock::format_millis(row.time)
+                        ))
+                        .font(theme::body(11.0))
+                        .color(theme::MUTED),
+                    );
+                });
+            });
+
+            let Some(report) = detail else {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("只有即時收到的報告才有鄉鎮明細")
+                        .font(theme::body(11.0))
+                        .color(theme::FAINT),
+                );
+                return;
+            };
+
+            ui.add_space(6.0);
+            if let Some(trem) = report.trem {
+                ui.label(
+                    RichText::new(format!(
+                        "TREM 最大震度 {}",
+                        theme::intensity_label(trem.min(9))
+                    ))
+                    .font(theme::body(12.0))
+                    .color(theme::MUTED),
+                );
+            }
+            if report.list.is_empty() {
+                return;
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("各縣市震度")
+                    .font(theme::body(12.0))
+                    .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            let mut counties: Vec<(&String, &CityIntensity)> = report.list.iter().collect();
+            counties.sort_by(|a, b| b.1.int.cmp(&a.1.int).then_with(|| a.0.cmp(b.0)));
+            ScrollArea::vertical()
+                .id_salt("report-counties")
+                .max_height(160.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (county, city) in counties {
+                        ui.horizontal(|ui| {
+                            let (chip, _) =
+                                ui.allocate_exact_size(Vec2::new(36.0, 22.0), Sense::hover());
+                            let lv = city.int.min(9);
+                            ui.painter().rect_filled(
+                                chip,
+                                CornerRadius::same(6),
+                                theme::INTENSITY[lv as usize],
+                            );
+                            ui.painter().text(
+                                chip.center(),
+                                Align2::CENTER_CENTER,
+                                theme::intensity_label(lv),
+                                theme::bold(13.0),
+                                theme::intensity_text_color(lv),
+                            );
+                            ui.label(
+                                RichText::new(county.as_str())
+                                    .font(theme::body(13.0))
+                                    .color(theme::TEXT),
+                            );
+                        });
                     }
                 });
         });
@@ -1658,11 +2028,16 @@ fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
     response
 }
 
-/// 報告清單的一列。
-fn report_row(ui: &mut Ui, item: &ReportListItem) {
+/// 報告清單的一列（可點選）。
+fn report_row(ui: &mut Ui, item: &ReportListItem, selected: bool) -> Response {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
-    egui::Frame::new()
-        .fill(theme::SURFACE)
+    let fill = if selected {
+        theme::SURFACE.linear_multiply(1.25)
+    } else {
+        theme::SURFACE
+    };
+    let inner = egui::Frame::new()
+        .fill(fill)
         .corner_radius(theme::RADIUS_ITEM)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
@@ -1716,6 +2091,8 @@ fn report_row(ui: &mut Ui, item: &ReportListItem) {
                 });
             });
         });
+    let id = ui.id().with(("report-row", item.id.as_str()));
+    ui.interact(inner.response.rect, id, Sense::click())
 }
 
 /// 測站卡片裡的一列讀數。
