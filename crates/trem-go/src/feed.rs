@@ -301,29 +301,27 @@ async fn run_replay<F: Fn() + Send + 'static>(
         // 固定每秒一次；等待期間仍可接收停止或切換報告的命令。
         let sleep = tokio::time::sleep(REPLAY_INTERVAL);
         tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                command = commands.recv() => match command {
-                    Some(FeedCommand::StartReplay { start_ms, report_id }) => {
-                        return ReplayOutcome::Switch(ReplaySession {
-                            start_ms,
-                            report_id,
-                            local_ms: clock::now_millis(),
-                            count: 0,
-                        });
-                    }
-                    Some(FeedCommand::StopReplay) => {
-                        let _ = tx.send(FeedMessage::ReplayEnded {
-                            report_id: session.report_id.clone(),
-                            expired: false,
-                        });
-                        wake();
-                        return ReplayOutcome::Done;
-                    }
-                    None => return ReplayOutcome::Done,
-                },
-            }
+        tokio::select! {
+            _ = &mut sleep => {}
+            command = commands.recv() => match command {
+                Some(FeedCommand::StartReplay { start_ms, report_id }) => {
+                    return ReplayOutcome::Switch(ReplaySession {
+                        start_ms,
+                        report_id,
+                        local_ms: clock::now_millis(),
+                        count: 0,
+                    });
+                }
+                Some(FeedCommand::StopReplay) => {
+                    let _ = tx.send(FeedMessage::ReplayEnded {
+                        report_id: session.report_id.clone(),
+                        expired: false,
+                    });
+                    wake();
+                    return ReplayOutcome::Done;
+                }
+                None => return ReplayOutcome::Done,
+            },
         }
     }
 }
