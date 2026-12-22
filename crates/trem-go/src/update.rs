@@ -12,8 +12,10 @@ use base64::Engine as _;
 use semver::Version;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// 多久檢查一次更新（與 TREM-Lite 相同）。
@@ -89,6 +91,26 @@ pub fn platform_key() -> Option<&'static str> {
     }
 }
 
+/// 啟動時的執行檔路徑。
+///
+/// Unix 上覆蓋執行檔後 `/proc/self/exe` 會指向 `(deleted)`，所以先記下來給
+/// [`restart`] 用。
+static EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// 記住目前的執行檔路徑；應在 [`apply_staged`] 之前呼叫。
+pub fn remember_current_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = EXE_PATH.set(exe);
+    }
+}
+
+fn exe_path() -> Option<PathBuf> {
+    EXE_PATH
+        .get()
+        .cloned()
+        .or_else(|| std::env::current_exe().ok())
+}
+
 /// 遠端版本是否比目前版本新。
 pub fn is_newer(remote: &str, current: &str) -> bool {
     match (
@@ -138,6 +160,82 @@ fn stage(dir: &Path, version: &str, signature: &str, bytes: &[u8]) -> Result<(),
     std::fs::write(dir.join("signature"), signature).map_err(|error| error.to_string())?;
     std::fs::write(dir.join("version"), version).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 更新檔是壓縮檔（Windows 是 zip，其他平台是 tar.gz），取出裡面的執行檔。
+pub fn extract_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let binary = if bytes.starts_with(b"PK\x03\x04") {
+        extract_zip(bytes)?
+    } else if bytes.starts_with(&[0x1f, 0x8b]) {
+        extract_tar_gz(bytes)?
+    } else {
+        return Err("更新檔不是可辨識的壓縮格式".to_string());
+    };
+    if !looks_like_executable(&binary) {
+        return Err("更新檔裡不是這個平台的可執行檔".to_string());
+    }
+    Ok(binary)
+}
+
+fn looks_like_executable(bytes: &[u8]) -> bool {
+    if cfg!(windows) {
+        bytes.starts_with(b"MZ")
+    } else if cfg!(target_os = "macos") {
+        bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    } else {
+        bytes.starts_with(b"\x7fELF")
+    }
+}
+
+fn extract_zip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("更新壓縮檔解析失敗：{error}"))?;
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file
+            .name()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if name == "trem-go.exe" || name == "trem-go" {
+            let mut out = Vec::new();
+            file.read_to_end(&mut out)
+                .map_err(|error| error.to_string())?;
+            return Ok(out);
+        }
+    }
+    Err("更新壓縮檔裡找不到執行檔".to_string())
+}
+
+fn extract_tar_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive.entries().map_err(|error| error.to_string())?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| error.to_string())?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(|error| error.to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name == "trem-go" || name == "trem-go.exe" {
+            let mut out = Vec::new();
+            entry
+                .read_to_end(&mut out)
+                .map_err(|error| error.to_string())?;
+            return Ok(out);
+        }
+    }
+    Err("更新壓縮檔裡找不到執行檔".to_string())
 }
 
 /// 清掉快取裡的更新檔。
@@ -227,6 +325,8 @@ async fn check_once(
         .await
         .map_err(|error| error.to_string())?;
     verify(&config.pubkey, &bytes, &release.signature)?;
+    // 先確認壓縮檔裡真的有可執行檔，壞檔不要留在快取裡。
+    extract_binary(&bytes)?;
     let dir = staging_dir().ok_or("找不到快取目錄")?;
     stage(&dir, &manifest.version, &release.signature, &bytes)?;
     log::info!("更新 {} 已下載並驗簽完成，下次啟動時套用", manifest.version);
@@ -236,47 +336,57 @@ async fn check_once(
     Ok(())
 }
 
-/// 啟動時套用已下載的更新：驗簽、換掉目前的執行檔，失敗就照常啟動舊版。
-pub fn apply_staged(config: &UpdateConfig) {
+/// 啟動時套用已下載的更新：驗簽、解壓、換掉目前的執行檔，失敗就照常啟動舊版。
+///
+/// 回傳 `true` 代表執行檔已換成新版，呼叫端應立刻重新啟動讓新版本生效。
+pub fn apply_staged(config: &UpdateConfig) -> bool {
     if !config.enabled {
-        return;
+        return false;
     }
     let Some(dir) = staging_dir() else {
-        return;
+        return false;
     };
     let Some(version) = staged_version_in(&dir) else {
-        return;
+        return false;
     };
     if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
         clear_staged(&dir);
-        return;
+        return false;
     }
     if config.pubkey.trim().is_empty() {
         log::warn!("更新 {version} 已下載，但 [update] pubkey 未設定，略過套用");
-        return;
+        return false;
     }
     let Ok(bytes) = std::fs::read(dir.join("package")) else {
         log::warn!("更新檔讀取失敗，略過套用");
-        return;
+        return false;
     };
     let Ok(signature) = std::fs::read_to_string(dir.join("signature")) else {
         log::warn!("更新簽章讀取失敗，略過套用");
-        return;
+        return false;
     };
     // 下載時已驗過一次；檔案在快取放了一段時間，套用前再驗一次。
     if let Err(error) = verify(&config.pubkey, &bytes, &signature) {
         log::warn!("更新簽章驗證失敗，略過套用：{error}");
         clear_staged(&dir);
-        return;
+        return false;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let binary = match extract_binary(&bytes) {
+        Ok(binary) => binary,
+        Err(error) => {
+            log::warn!("更新檔解壓失敗，略過套用：{error}");
+            clear_staged(&dir);
+            return false;
+        }
+    };
+    let Some(exe) = exe_path() else {
         log::warn!("抓不到執行檔路徑，略過套用更新");
-        return;
+        return false;
     };
     let new_path = exe.with_extension("new");
-    if let Err(error) = std::fs::write(&new_path, &bytes) {
+    if let Err(error) = std::fs::write(&new_path, &binary) {
         log::warn!("更新檔寫入失敗：{error}");
-        return;
+        return false;
     }
 
     #[cfg(windows)]
@@ -296,12 +406,12 @@ pub fn apply_staged(config: &UpdateConfig) {
         if !renamed {
             log::warn!("舊執行檔改名失敗，這次先不套用更新");
             let _ = std::fs::remove_file(&new_path);
-            return;
+            return false;
         }
         if let Err(error) = std::fs::rename(&new_path, &exe) {
             log::warn!("新執行檔替換失敗：{error}");
             let _ = std::fs::rename(&old, &exe);
-            return;
+            return false;
         }
         let _ = std::fs::remove_file(&old);
     }
@@ -312,11 +422,12 @@ pub fn apply_staged(config: &UpdateConfig) {
         if let Err(error) = std::fs::rename(&new_path, &exe) {
             log::warn!("新執行檔替換失敗：{error}");
             let _ = std::fs::remove_file(&new_path);
-            return;
+            return false;
         }
     }
     log::info!("已套用更新 {version}");
     clear_staged(&dir);
+    true
 }
 
 /// 重啟時傳給新實例的參數 —— 讓它等舊實例結束再搶單一實例鎖。
@@ -324,7 +435,7 @@ pub const RESTART_ARG: &str = "--restarted";
 
 /// 重新啟動目前程式以套用已下載的更新。
 pub fn restart() {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = exe_path() else {
         log::warn!("抓不到執行檔路徑，無法重新啟動");
         return;
     };
@@ -384,6 +495,42 @@ mod tests {
     fn rejects_bad_signature() {
         assert!(verify("not-base64", b"data", "sig").is_err());
         assert!(verify("", b"data", "").is_err());
+    }
+
+    #[test]
+    fn extracts_zip_update() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("trem-go.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"MZ-test").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(extract_zip(&bytes).unwrap(), b"MZ-test");
+    }
+
+    #[test]
+    fn extracts_tar_gz_update() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Regular);
+            builder
+                .append_data(&mut header, "trem-go", &b"\x7fELF"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let bytes = encoder.finish().unwrap();
+        assert_eq!(extract_tar_gz(&bytes).unwrap(), b"\x7fELF");
+    }
+
+    #[test]
+    fn rejects_unknown_archive() {
+        assert!(extract_binary(b"not an archive").is_err());
+        assert!(extract_binary(b"").is_err());
     }
 
     #[test]

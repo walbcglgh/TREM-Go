@@ -172,6 +172,11 @@ struct SettingsChanges {
     autostart: Option<bool>,
 }
 
+/// 設定視窗的原生視窗 ID。
+fn settings_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("trem-settings")
+}
+
 /// 主應用程式。
 pub struct TremGo {
     ctx: egui::Context,
@@ -335,13 +340,13 @@ impl TremGo {
                 self.map_rect.max.y,
             ),
         );
-        // 縣市資料含東沙島（北緯 10°），直接拿它的 bounds 會把台灣本島縮成一小點。
-        // 用本島的經緯度範圍（含澎湖），投影成平面座標再 fit。
+        // 縣市資料含東沙島（北緯 10°）與馬祖（北緯 26°），直接拿它的 bounds 會把
+        // 台灣本島縮成一小點或整張往北偏。這裡用本島加澎湖的經緯度範圍，投影成平面座標再 fit。
         let island = Rect::from_min_max(
-            project(119.3, 26.4).to_pos2(),
-            project(122.2, 21.8).to_pos2(),
+            project(119.3, 25.35).to_pos2(),
+            project(122.1, 21.85).to_pos2(),
         );
-        self.view.fit(island, visible, 16.0);
+        self.view.fit(island, self.map_rect, visible, 16.0);
     }
 
     /// 第一報時把地圖移到受影響鄉鎮（舊版 `focusEew`）。
@@ -372,6 +377,7 @@ impl TremGo {
         );
         self.view.fit(
             Rect::from_min_max(Pos2::new(min.x, min.y), Pos2::new(max.x, max.y)),
+            self.map_rect,
             visible,
             32.0,
         );
@@ -1711,18 +1717,42 @@ impl TremGo {
                 return;
             }
 
-            // 收合時只顯示 3 筆；展開時卡片直接往下變高，不再固定高度捲動。
+            // 收合時顯示 3 筆；展開時卡片長高到約 4 筆，其餘用捲軸滑動，
+            // 避免整個列表衝出視窗。
             let limit = if self.reports_expanded { 24 } else { 3 };
             let visible = self.reports.iter().filter(|item| match replay_start {
                 Some(start) => item.time < start || replay_id.as_deref() == Some(item.id.as_str()),
                 None => true,
             });
-            for item in visible.take(limit) {
-                let selected = self.selected_report.as_deref() == Some(item.id.as_str());
-                if report_row(ui, item, selected).clicked() {
-                    clicked = Some(item.id.clone());
+            if self.reports_expanded {
+                ui.scope(|ui| {
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("reports-scroll")
+                        .max_height(4.0 * 68.0 + 3.0 * 6.0)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            for item in visible.take(limit) {
+                                let selected =
+                                    self.selected_report.as_deref() == Some(item.id.as_str());
+                                if report_row(ui, item, selected).clicked() {
+                                    clicked = Some(item.id.clone());
+                                }
+                            }
+                        });
+                });
+            } else {
+                for item in visible.take(limit) {
+                    let selected = self.selected_report.as_deref() == Some(item.id.as_str());
+                    if report_row(ui, item, selected).clicked() {
+                        clicked = Some(item.id.clone());
+                    }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
             }
         });
         if expand {
@@ -1954,50 +1984,74 @@ impl TremGo {
         });
     }
 
-    /// 設定視窗 —— TREM-Lite 風格的左側選單。
+    /// 設定視窗 —— 獨立原生視窗，左側選單（TREM-Lite 風格）。
     fn show_settings(&mut self, ctx: &egui::Context) {
         if !self.settings.open {
             return;
         }
-        let mut open = true;
+        let viewport_id = settings_viewport_id();
+        let builder = egui::ViewportBuilder::default()
+            .with_title("TREM-Go — 設定")
+            .with_inner_size([720.0, 580.0])
+            .with_min_inner_size([640.0, 480.0]);
+        let ctx = ctx.clone();
         let mut changes = SettingsChanges::default();
-        let _ = egui::Window::new("TREM-Go — 設定")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(600.0)
-            .default_pos(pos2(EDGE + 64.0, EDGE))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-                ui.horizontal(|ui| {
-                    // 左側選單。
-                    ui.vertical(|ui| {
-                        ui.set_width(104.0);
-                        ui.add_space(4.0);
-                        for tab in SettingsTab::ALL {
-                            let selected = self.settings.tab == tab;
-                            if settings_tab_button(ui, tab.label(), selected).clicked() {
-                                self.settings.tab = tab;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(452.0);
+        let mut close = false;
+        ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
+                close = true;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BACKGROUND)
+                        .inner_margin(egui::Margin::same(16)),
+                )
+                .show(ui, |ui| {
+                    self.settings_shell(ui, &mut changes);
+                });
+            // 所在地選擇視窗開在設定視窗裡，不再疊在地圖上。
+            self.show_location_window(ui.ctx());
+        });
+        if close {
+            self.settings.open = false;
+            self.settings.location_open = false;
+        }
+        self.apply_settings_changes(changes);
+    }
+
+    /// 設定視窗的內容：左側分頁選單 + 右側可捲動的設定頁。
+    fn settings_shell(&mut self, ui: &mut Ui, changes: &mut SettingsChanges) {
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(140.0);
+                ui.add_space(4.0);
+                for tab in SettingsTab::ALL {
+                    let selected = self.settings.tab == tab;
+                    if settings_tab_button(ui, tab.label(), selected).clicked() {
+                        self.settings.tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-content")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         match self.settings.tab {
-                            SettingsTab::General => self.settings_general(ui, &mut changes),
-                            SettingsTab::Alerts => self.settings_alerts(ui, &mut changes),
-                            SettingsTab::Audio => self.settings_audio(ui, &mut changes),
+                            SettingsTab::General => self.settings_general(ui, changes),
+                            SettingsTab::Alerts => self.settings_alerts(ui, changes),
+                            SettingsTab::Audio => self.settings_audio(ui, changes),
                             SettingsTab::Status => self.settings_status(ui),
                             SettingsTab::About => settings_about(ui),
                         }
                     });
-                });
             });
-        if !open {
-            self.settings.open = false;
-        }
-        self.apply_settings_changes(changes);
+        });
     }
 
     /// 把設定視窗收集的變更一次套用。
@@ -2283,6 +2337,7 @@ impl TremGo {
             .collapsible(false)
             .resizable(false)
             .default_width(400.0)
+            .default_pos(pos2(180.0, 110.0))
             .show(ctx, |ui| {
                 ui.set_width(376.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
@@ -2387,7 +2442,14 @@ impl TremGo {
                     }
                     ui.add_space(10.0);
                     if circle_button(ui, "⚙").on_hover_text("設定").clicked() {
-                        self.settings.open = !self.settings.open;
+                        if self.settings.open {
+                            ctx.send_viewport_cmd_to(
+                                settings_viewport_id(),
+                                ViewportCommand::Focus,
+                            );
+                        } else {
+                            self.settings.open = true;
+                        }
                     }
                 });
             });
@@ -2587,7 +2649,6 @@ impl eframe::App for TremGo {
         self.side_panel(&ctx);
         self.top_left(&ctx);
         self.show_settings(&ctx);
-        self.show_location_window(&ctx);
         self.bottom_left(&ctx);
         self.legend(&ctx);
         self.notice_bar(&ctx);

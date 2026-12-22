@@ -63,16 +63,18 @@ impl MapView {
         self.center -= delta / self.zoom;
     }
 
-    /// 讓 `bounds` 剛好塞進 `rect`，並留一點邊距。
-    pub fn fit(&mut self, bounds: Rect, rect: Rect, margin: f32) {
+    /// 讓 `bounds` 剛好塞進 `area`（`screen` 是地圖實際繪製的範圍），並把 `bounds`
+    /// 置中在 `area` 裡 —— 右側有面板時 `area` 會比 `screen` 窄，地圖才不會被面板擋住。
+    pub fn fit(&mut self, bounds: Rect, screen: Rect, area: Rect, margin: f32) {
         let size = bounds.size();
-        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        if size.x <= 0.0 || size.y <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
             return;
         }
-        let zoom_x = (rect.width() - margin * 2.0).max(1.0) / size.x;
-        let zoom_y = (rect.height() - margin * 2.0).max(1.0) / size.y;
+        let zoom_x = (area.width() - margin * 2.0).max(1.0) / size.x;
+        let zoom_y = (area.height() - margin * 2.0).max(1.0) / size.y;
         self.zoom = zoom_x.min(zoom_y).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.center = bounds.center().to_vec2();
+        let offset = area.center() - screen.center();
+        self.center = bounds.center().to_vec2() - offset / self.zoom;
     }
 }
 
@@ -261,6 +263,24 @@ mod tests {
             view.zoom_at(0.25, rect.center(), rect);
         }
         assert_eq!(view.zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn fit_centers_in_the_visible_area() {
+        let screen = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let area = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(968.0, 720.0));
+        let bounds = Rect::from_min_max(
+            project(119.3, 25.35).to_pos2(),
+            project(122.1, 21.85).to_pos2(),
+        );
+        let mut view = MapView::taiwan();
+        view.fit(bounds, screen, area, 16.0);
+        let center = view.to_screen(bounds.center().to_vec2(), screen);
+        assert!(
+            (center - area.center()).length() < 0.5,
+            "bounds 中心應對齊可見區域中心，得到 {center:?} 而非 {:?}",
+            area.center()
+        );
     }
 
     #[test]

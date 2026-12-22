@@ -47,8 +47,12 @@ fn main() -> eframe::Result<()> {
     };
 
     let config = config::Config::load();
-    // 上次背景下載的更新在這次啟動時先套用（驗簽、換執行檔）。
-    update::apply_staged(&config.update);
+    // 先記住執行檔路徑，再套用背景下載的更新（驗簽、解壓、換執行檔）。
+    // 換成功後立刻重新啟動，讓新版執行檔真正生效。
+    update::remember_current_exe();
+    if update::apply_staged(&config.update) {
+        update::restart();
+    }
     apply_autostart(config.behavior.start_with_system);
 
     // 與 SVG 標誌同款的視窗／工作列圖示。

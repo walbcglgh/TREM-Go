@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/trem-core", "crates/trem-cli", "crates/trem-go"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 # egui / eframe 0.38 整個家族都要求 1.95 以上，宣告低於它們沒有意義。
 rust-version = "1.95"
@@ -61,4 +61,7 @@ tract-onnx = "0.23.12"
 # 自動更新：版本比較與 minisign 簽章驗證（與 TREM-Lite 相同的簽章格式）。
 semver = "1"
 minisign-verify = "0.2"
+# 自動更新：解開下載的壓縮檔（Windows zip、其他平台 tar.gz）取出執行檔。
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+tar = "0.4"
 clap = { version = "4", features = ["derive"] }
