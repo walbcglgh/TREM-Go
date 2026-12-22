@@ -340,6 +340,10 @@ async fn check_once(
 ///
 /// 回傳 `true` 代表執行檔已換成新版，呼叫端應立刻重新啟動讓新版本生效。
 pub fn apply_staged(config: &UpdateConfig) -> bool {
+    // 清掉上次更新留下的舊執行檔（Windows 改名後當下刪不掉）。
+    if let Some(exe) = exe_path() {
+        let _ = std::fs::remove_file(exe.with_extension("old"));
+    }
     if !config.enabled {
         return false;
     }
