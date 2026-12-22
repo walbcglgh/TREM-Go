@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(
             expected.by_code.values().copied().max(),
             Some(4),
-            "M5.2 深度 10 的花蓮地震最大預估 4 級"
+            "M5.2 深度 10 的花蓮地震預估最大 4 級"
         );
         assert_eq!(expected.by_code.get(&100), Some(&2), "臺北市中正區 2 級");
         assert_eq!(expected.by_code.get(&970), Some(&4), "花蓮縣花蓮市 4 級");

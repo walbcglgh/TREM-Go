@@ -155,12 +155,12 @@ pub fn paint_s_ring_colored(
     painter.add(Shape::closed_line(points, Stroke::new(2.0, color)));
 }
 
-/// 震央的叉叉 —— 白框紅心，與舊版 `CrossMarker` 一樣。
+/// 震央的叉叉 —— 紅叉加深色描邊，在亮底或暗底上都清楚。
 pub fn paint_cross(painter: &Painter, eew: &ActiveEew, view: MapView, rect: Rect, visible: bool) {
     let (outline, inner) = if eew.status == Status::Cancel {
-        (theme::FAINT.linear_multiply(0.6), theme::MUTED)
+        (theme::BACKGROUND, theme::MUTED)
     } else {
-        (theme::TEXT, theme::WAVE_S_ALERT)
+        (theme::BACKGROUND, theme::WAVE_S_ALERT)
     };
     paint_cross_at(
         painter, eew.lat, eew.lon, view, rect, visible, outline, inner,
@@ -194,8 +194,9 @@ pub fn paint_cross_at(
     let c = Pos2::new(center.x + half, center.y - half);
     let d = Pos2::new(center.x - half, center.y + half);
     let width = (size * 0.26).clamp(3.0, 10.0);
-    painter.line_segment([a, b], Stroke::new(width + 3.0, outline));
-    painter.line_segment([c, d], Stroke::new(width + 3.0, outline));
+    // 描邊只比紅線寬一點點，收成乾淨的深色鍵邊，不再露出白邊。
+    painter.line_segment([a, b], Stroke::new(width + 2.4, outline));
+    painter.line_segment([c, d], Stroke::new(width + 2.4, outline));
     painter.line_segment([a, b], Stroke::new(width, inner));
     painter.line_segment([c, d], Stroke::new(width, inner));
 }

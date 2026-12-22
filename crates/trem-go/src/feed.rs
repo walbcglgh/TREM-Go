@@ -53,11 +53,8 @@ pub enum FeedMessage {
     Failed { what: &'static str, reason: String },
     /// 檔案重播開始；`total_secs` 是影格數（每秒一格）。
     FileReplayStarted { start_ms: u64, total_secs: u64 },
-    /// 重播結束；`report_id` 為 `None` 表示檔案重播，`expired` 表示跑滿 600 秒。
-    ReplayEnded {
-        report_id: Option<String>,
-        expired: bool,
-    },
+    /// 重播結束；`report_id` 為 `None` 表示檔案重播。
+    ReplayEnded { report_id: Option<String> },
 }
 
 /// UI 傳給饋送執行緒的命令。
@@ -309,7 +306,6 @@ async fn run_replay<F: Fn() + Send + 'static>(
         if replay_clock.expired(local) {
             let _ = tx.send(FeedMessage::ReplayEnded {
                 report_id: Some(session.report_id.clone()),
-                expired: true,
             });
             wake();
             return ReplayOutcome::Done;
@@ -337,7 +333,6 @@ async fn run_replay<F: Fn() + Send + 'static>(
                 Some(FeedCommand::StopReplay) => {
                     let _ = tx.send(FeedMessage::ReplayEnded {
                         report_id: Some(session.report_id.clone()),
-                        expired: false,
                     });
                     wake();
                     return ReplayOutcome::Done;
@@ -401,10 +396,7 @@ async fn run_file_replay<F: Fn() + Send + 'static>(
                     return FileOutcome::Switch(ReplayRequest { start_ms, report_id });
                 }
                 Some(FeedCommand::StopReplay) => {
-                    let _ = tx.send(FeedMessage::ReplayEnded {
-                        report_id: None,
-                        expired: false,
-                    });
+                    let _ = tx.send(FeedMessage::ReplayEnded { report_id: None });
                     wake();
                     return FileOutcome::Done;
                 }
@@ -413,10 +405,7 @@ async fn run_file_replay<F: Fn() + Send + 'static>(
         }
     }
 
-    let _ = tx.send(FeedMessage::ReplayEnded {
-        report_id: None,
-        expired: false,
-    });
+    let _ = tx.send(FeedMessage::ReplayEnded { report_id: None });
     wake();
     FileOutcome::Done
 }

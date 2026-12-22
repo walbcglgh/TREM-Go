@@ -414,8 +414,8 @@ impl TremGo {
                 } => {
                     self.enter_file_replay(start_ms, total_secs);
                 }
-                FeedMessage::ReplayEnded { report_id, expired } => {
-                    self.on_replay_ended(report_id.as_deref(), expired);
+                FeedMessage::ReplayEnded { report_id } => {
+                    self.on_replay_ended(report_id.as_deref());
                 }
             }
         }
@@ -516,7 +516,7 @@ impl TremGo {
         self.enter_replay(report_id.to_string(), start);
     }
 
-    /// 停止重播（按下停止或點重播膠囊）。
+    /// 停止重播（按下停止按鈕或再次點擊重播）。
     fn stop_replay(&mut self) {
         if self.replay.is_some() {
             self.feed.stop_replay();
@@ -524,8 +524,8 @@ impl TremGo {
         }
     }
 
-    /// 背景回報重播結束（到期、停止或檔案播完）。
-    fn on_replay_ended(&mut self, report_id: Option<&str>, expired: bool) {
+    /// 背景回報重播結束（到期、停止或檔案播完）—— 直接回到待機狀態，不跳提示。
+    fn on_replay_ended(&mut self, report_id: Option<&str>) {
         let matches = match (&self.replay, report_id) {
             (Some(replay), Some(id)) => replay.report_id.as_deref() == Some(id),
             (Some(replay), None) => replay.report_id.is_none(),
@@ -535,9 +535,6 @@ impl TremGo {
             return;
         }
         self.leave_replay();
-        if expired {
-            self.notice = Some("重播已滿 600 秒，自動結束".to_string());
-        }
     }
 
     /// 更新重啟的安靜時段：沒有預警、測站觸發、重播，且最後事件已過 5 分鐘。
@@ -1094,31 +1091,40 @@ impl TremGo {
             .map(|town| (town.lat, town.lon))
     }
 
-    /// 在地圖上標出使用者設定的所在地。
+    /// 在地圖上標出使用者設定的所在地 —— 水滴形定位圖釘，尖端對準所在地。
     fn paint_home_marker(&self, painter: &egui::Painter, rect: Rect) {
         let Some((lat, lon)) = self.home_location() else {
             return;
         };
-        let center = self.view.to_screen(project(lon, lat), rect);
-        if !rect.contains(center) {
+        let tip = self.view.to_screen(project(lon, lat), rect);
+        if !rect.contains(tip) {
             return;
         }
-        // 小十字標記（深色描邊 + 白十字），比同心圓更清楚也不遮住測站。
-        let arm = 7.0;
-        let stroke_dark = Stroke::new(4.0, theme::BACKGROUND);
-        let stroke_light = Stroke::new(2.0, theme::TEXT);
-        let horizontal = [
-            pos2(center.x - arm, center.y),
-            pos2(center.x + arm, center.y),
-        ];
-        let vertical = [
-            pos2(center.x, center.y - arm),
-            pos2(center.x, center.y + arm),
-        ];
-        painter.line_segment(horizontal, stroke_dark);
-        painter.line_segment(vertical, stroke_dark);
-        painter.line_segment(horizontal, stroke_light);
-        painter.line_segment(vertical, stroke_light);
+        let head = pos2(tip.x, tip.y - 10.5);
+        // 深色外框，讓圖釘在任何底色上都清楚。
+        painter.circle_filled(head, 7.8, theme::BACKGROUND);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(tip.x - 5.8, tip.y - 5.2),
+                pos2(tip.x + 5.8, tip.y - 5.2),
+                pos2(tip.x, tip.y + 1.8),
+            ],
+            theme::BACKGROUND,
+            Stroke::NONE,
+        ));
+        // 白色圖釘本體。
+        painter.circle_filled(head, 6.0, theme::TEXT);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(tip.x - 4.4, tip.y - 5.8),
+                pos2(tip.x + 4.4, tip.y - 5.8),
+                pos2(tip.x, tip.y - 0.2),
+            ],
+            theme::TEXT,
+            Stroke::NONE,
+        ));
+        // 中間的圓孔。
+        painter.circle_filled(head, 2.4, theme::BACKGROUND);
     }
 
     /// 選中地震報告的震央叉叉與鄉鎮震度點（沒有 EEW、也不在重播時才畫）。
@@ -1160,7 +1166,7 @@ impl TremGo {
             self.view,
             rect,
             true,
-            theme::TEXT,
+            theme::BACKGROUND,
             theme::WAVE_S_ALERT,
         );
     }
@@ -1406,37 +1412,34 @@ impl TremGo {
         let row = Rect::from_min_max(pos2(content.min.x, content.max.y - 28.0), content.max);
         paint_parameters(&detail_painter, row, eew.mag, eew.depth);
 
-        // 頁尾：預估最大震度與發震時間。
-        let footer = Rect::from_min_size(
-            pos2(body.min.x + 12.0, inner.min.y + 72.0 + 4.0),
-            Vec2::new(body.width() - 24.0, 16.0),
-        );
-        let cy = footer.center().y;
+        // 頁尾：震度方塊下方標「預估最大震度」，右邊是發震時間。
+        let footer_cy = inner.min.y + 72.0 + 10.0;
         painter.text(
-            pos2(footer.min.x, cy),
-            Align2::LEFT_CENTER,
+            pos2(box_rect.center().x, footer_cy),
+            Align2::CENTER_CENTER,
             "預估最大震度",
-            theme::body(11.0),
-            theme::fade(theme::TEXT, 0.75),
+            theme::body(10.5),
+            theme::fade(theme::TEXT, 0.7),
         );
-        let time_label = "發震";
-        let label_width = painter
-            .layout_no_wrap(time_label.to_string(), theme::body(12.0), theme::TEXT)
+        let time_text = clock::format_millis(eew.origin_ms);
+        let time_width = painter
+            .layout_no_wrap(time_text.clone(), theme::body(14.0), theme::TEXT)
             .size()
             .x;
+        let time_right = body.max.x - 12.0;
         painter.text(
-            pos2(footer.max.x, cy),
+            pos2(time_right, footer_cy),
             Align2::RIGHT_CENTER,
-            time_label,
-            theme::body(12.0),
-            theme::fade(theme::TEXT, 0.75),
+            time_text,
+            theme::body(14.0),
+            theme::TEXT,
         );
         painter.text(
-            pos2(footer.max.x - label_width - 4.0, cy),
+            pos2(time_right - time_width - 4.0, footer_cy),
             Align2::RIGHT_CENTER,
-            clock::format_millis(eew.origin_ms),
-            theme::body(15.0),
-            theme::TEXT,
+            "發震",
+            theme::body(11.5),
+            theme::fade(theme::TEXT, 0.7),
         );
 
         if eew.status == Status::Cancel {
@@ -1492,7 +1495,7 @@ impl TremGo {
                     let mut stop_replay = false;
                     if let Some(replay) = self.replay.as_ref() {
                         let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
-                        if replay_pill(ui, elapsed, replay.file_total_secs).clicked() {
+                        if replay_pill(ui, elapsed, replay.file_total_secs) {
                             stop_replay = true;
                         }
                     }
@@ -1512,10 +1515,11 @@ impl TremGo {
                     ui.add_space(10.0);
                     self.eew_card(ui);
                     // 舊版把所在地預估卡放在資訊卡下面，一場預警一張。
+                    let multiple = self.board.active().len() > 1;
                     for (index, eew) in self.board.active().iter().enumerate() {
                         if let Some(estimate) = self.local_estimate(eew, now) {
                             ui.add_space(4.0);
-                            wave_timer_card(ui, &estimate, index + 1);
+                            wave_timer_card(ui, &estimate, multiple.then_some(index + 1));
                         }
                     }
                     if !self.board.active().is_empty() && self.clf_probs.is_some() {
@@ -2823,29 +2827,36 @@ fn paint_pip(ui: &mut Ui, eew: &ActiveEew, return_main: &mut bool, dismiss: &mut
 }
 
 /// 所在地預估卡 —— 舊版 `WaveTimer.vue`。
-fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, index: usize) {
+fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, badge: Option<usize>) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 80.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, theme::RADIUS_BOX, theme::SURFACE);
 
-    // 直排的「所在地預估」（舊版 writing-mode: vertical-rl）。
-    let title = "所在地預估";
-    let step = 11.5;
-    let first_y = rect.center().y - step * (title.chars().count() as f32 - 1.0) / 2.0;
-    for (offset, ch) in title.chars().enumerate() {
+    // 標題列：左邊「所在地預估」，多場預警時右邊顯示編號。
+    let header_cy = rect.min.y + 16.0;
+    painter.text(
+        pos2(rect.min.x + 12.0, header_cy),
+        Align2::LEFT_CENTER,
+        "所在地預估",
+        theme::body(11.5),
+        theme::fade(theme::TEXT, 0.65),
+    );
+    if let Some(index) = badge {
+        let badge_center = pos2(rect.max.x - 21.0, header_cy);
+        painter.circle_filled(badge_center, 9.0, theme::BADGE);
         painter.text(
-            pos2(rect.min.x + 17.5, first_y + step * offset as f32),
+            badge_center,
             Align2::CENTER_CENTER,
-            ch.to_string(),
-            theme::body(11.0),
-            theme::fade(theme::TEXT, 0.6),
+            index.to_string(),
+            theme::bold(11.0),
+            theme::BLACK,
         );
     }
 
-    // 右邊的容器：震度方塊 + P/S 波倒數。
+    // 內容列：震度方塊 + P/S 波倒數。
     let container = Rect::from_min_max(
-        pos2(rect.min.x + 31.0, rect.min.y + 8.0),
+        pos2(rect.min.x + 8.0, rect.min.y + 28.0),
         pos2(rect.max.x - 8.0, rect.max.y - 8.0),
     );
     painter.rect_filled(container, theme::RADIUS_ITEM, theme::SURFACE_VARIANT);
@@ -2861,13 +2872,13 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, index: usize) {
         intensity_box.center(),
         Align2::CENTER_CENTER,
         theme::intensity_label(level),
-        theme::bold(30.0),
+        theme::bold(28.0),
         theme::intensity_text_color(level),
     );
 
     let timers = Rect::from_min_max(
         pos2(intensity_box.max.x + 8.0, container.min.y),
-        container.max,
+        pos2(container.max.x - 4.0, container.max.y),
     );
     let column = timers.width() / 2.0;
     for (offset, (name, left)) in [("P波", estimate.p_left), ("S波", estimate.s_left)]
@@ -2875,11 +2886,17 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, index: usize) {
         .enumerate()
     {
         let x = timers.min.x + column * offset as f32;
+        if offset == 1 {
+            painter.line_segment(
+                [pos2(x, timers.min.y + 9.0), pos2(x, timers.max.y - 9.0)],
+                Stroke::new(1.0, theme::fade(theme::TEXT, 0.12)),
+            );
+        }
         painter.text(
-            pos2(x + 4.0, container.min.y + 9.5),
+            pos2(x + 10.0, container.min.y + 8.5),
             Align2::LEFT_CENTER,
             name,
-            theme::body(12.0),
+            theme::body(11.5),
             theme::fade(theme::TEXT, 0.6),
         );
         let value = if left > 0 {
@@ -2888,27 +2905,13 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, index: usize) {
             "抵達".to_string()
         };
         painter.text(
-            pos2(x + column / 2.0, container.min.y + 30.0),
-            Align2::CENTER_CENTER,
+            pos2(x + 10.0, container.min.y + 28.5),
+            Align2::LEFT_CENTER,
             value,
-            theme::bold(22.0),
+            theme::bold(if left > 0 { 20.0 } else { 18.0 }),
             theme::TEXT,
         );
     }
-
-    // 右上角的編號徽章（舊版 translate: 25% -25%）。
-    let badge = Rect::from_min_size(
-        pos2(container.max.x - 15.0, container.min.y - 5.0),
-        Vec2::splat(20.0),
-    );
-    painter.rect_filled(badge, CornerRadius::same(10), theme::BADGE);
-    painter.text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        index.to_string(),
-        theme::bold(12.0),
-        theme::BLACK,
-    );
 }
 
 /// 規模與深度 —— 左邊紫色色條、右邊紅色色條，背景壓著淡淡的「規模」「深度」。
@@ -3077,27 +3080,46 @@ fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// 重播中的狀態膠囊 —— 黃底黑字，點擊停止重播。
-fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 40.0), Sense::click());
-    let fill = if response.hovered() {
-        theme::EEW_WARN.linear_multiply(0.9)
-    } else {
-        theme::EEW_WARN
-    };
-    ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
-    let text = match file_total_secs {
-        Some(total) => format!("檔案重播 {elapsed_secs} / {total} 秒（點擊停止）"),
-        None => format!("重播中 {elapsed_secs} / 600 秒（點擊停止）"),
-    };
+/// 重播中的狀態膠囊 —— 黃底黑字，右邊是正方形停止按鈕；按下時回傳 `true`。
+fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 40.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, theme::RADIUS_PILL, theme::EEW_WARN);
     ui.painter().text(
         pos2(rect.min.x + 16.0, rect.center().y),
         Align2::LEFT_CENTER,
-        text,
-        theme::body(14.0),
+        "重播中…",
+        theme::bold(14.0),
         theme::BLACK,
     );
-    response
+
+    // 右邊的停止按鈕：正方形代表停止。
+    let stop_rect =
+        Rect::from_center_size(pos2(rect.max.x - 26.0, rect.center().y), Vec2::splat(28.0));
+    let stop = ui.interact(stop_rect, ui.id().with("replay-stop"), Sense::click());
+    let total = file_total_secs.unwrap_or(600);
+    ui.painter().text(
+        pos2(stop_rect.min.x - 10.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{elapsed_secs} / {total} 秒"),
+        theme::body(11.0),
+        theme::fade(theme::BLACK, 0.65),
+    );
+    let fill = if stop.is_pointer_button_down_on() {
+        theme::fade(theme::BLACK, 0.28)
+    } else if stop.hovered() {
+        theme::fade(theme::BLACK, 0.16)
+    } else {
+        theme::fade(theme::BLACK, 0.08)
+    };
+    ui.painter().circle_filled(stop_rect.center(), 14.0, fill);
+    ui.painter().rect_filled(
+        Rect::from_center_size(stop_rect.center(), Vec2::splat(9.0)),
+        CornerRadius::same(2),
+        theme::BLACK,
+    );
+    stop.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// 更新已就緒的提示膠囊 —— 點擊立即重新啟動。
