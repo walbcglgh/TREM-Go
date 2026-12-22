@@ -118,6 +118,8 @@ jobs:
   release:
     name: publish
     needs: build
+    # 就算 macOS runner 排不到而被取消，也要先把已完成的平台發佈出去。
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -149,17 +151,17 @@ jobs:
           dist = pathlib.Path("dist")
           platforms = {}
           for key, asset in assets.items():
-              if not (dist / asset).exists():
-                  print(f"缺少 {asset}", file=sys.stderr)
-                  sys.exit(1)
               sig = dist / (asset + ".sig")
-              if not sig.exists():
-                  print(f"{asset} 沒有簽章（未設定 TAURI_SIGNING_PRIVATE_KEY），不產生 latest.json")
-                  sys.exit(0)
+              if not (dist / asset).exists() or not sig.exists():
+                  print(f"缺少 {asset} 或其簽章，這次先略過 {key}")
+                  continue
               platforms[key] = {
                   "signature": sig.read_text().strip(),
                   "url": f"{base}/{asset}",
               }
+          if not platforms:
+              print("沒有任何可發佈的平台", file=sys.stderr)
+              sys.exit(1)
           manifest = {
               "version": version,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
