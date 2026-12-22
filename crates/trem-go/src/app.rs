@@ -417,6 +417,14 @@ impl TremGo {
                 FeedMessage::ReplayEnded { report_id } => {
                     self.on_replay_ended(report_id.as_deref());
                 }
+                FeedMessage::LiveEew(list) => {
+                    // 重播期間真的發生地震 —— 立刻停止重播、切回即時時鐘與真實預警。
+                    if self.replay.is_some() {
+                        self.stop_replay();
+                    }
+                    self.last_event_ms = clock::now_millis();
+                    self.on_event(Event::Eew(list));
+                }
             }
         }
         for event in self.updater.drain() {
@@ -677,7 +685,7 @@ impl TremGo {
                     if first && self.config.behavior.focus_window_when_eew && !replaying {
                         self.ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
-                    if first && self.config.behavior.focus_map_when_eew {
+                    if first && self.config.behavior.focus_map_when_eew && !replaying {
                         if let Some(target) = self
                             .board
                             .active()
@@ -2459,16 +2467,17 @@ impl TremGo {
             });
     }
 
-    /// 左下角的時間。
+    /// 左下角的時間 —— 重播時顯示重播時鐘（黃色），回到即時就恢復白字。
     fn bottom_left(&self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("bottom-left"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(clock::now())
-                        .font(theme::body(15.0))
-                        .color(theme::TEXT),
-                );
+                let (text, color) = if self.replay.is_some() {
+                    (clock::format_millis(self.now_ms()), theme::EEW_WARN)
+                } else {
+                    (clock::now(), theme::TEXT)
+                };
+                ui.label(RichText::new(text).font(theme::body(15.0)).color(color));
             });
     }
 
@@ -3096,7 +3105,7 @@ fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> 
     // 右邊的停止按鈕：正方形代表停止。
     let stop_rect =
         Rect::from_center_size(pos2(rect.max.x - 26.0, rect.center().y), Vec2::splat(28.0));
-    let stop = ui.interact(stop_rect, ui.id().with("replay-stop"), Sense::click());
+    let stop = ui.interact(stop_rect, ui.scope_id().with("replay-stop"), Sense::click());
     let total = file_total_secs.unwrap_or(600);
     ui.painter().text(
         pos2(stop_rect.min.x - 10.0, rect.center().y),

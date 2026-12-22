@@ -4,26 +4,33 @@
 //! 收到的事件透過 `std::sync::mpsc` 交給 UI，UI 每幀把佇列清空。
 //!
 //! 地震報告重播（舊版 `ReplayControler`、TREM-Lite `replay.ts`）也走同一條
-//! 執行緒：進入重播時收掉 SSE，改成依重播時鐘每秒輪詢 archive；結束或
-//! 使用者停止後再重新連回即時串流。
+//! 執行緒：進入重播時收掉即時 SSE，改成依重播時鐘每秒輪詢 archive；背景另開
+//! 一條只聽即時 EEW 的連線，真的發生新地震時切回即時。結束或使用者停止後
+//! 再重新連回即時串流。
 //!
 //! 這個模組不碰任何 egui 的東西 —— 方便之後換成別的 GUI 或加 headless 模式。
 
 use crate::clock;
 use crate::config::Config;
+use crate::eew::{Status, EEW_AUTHOR};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use trem_core::client::{Event, Mode};
 use trem_core::endpoint::{HostPool, CORE_HOSTS, CORE_STATIC_HOSTS};
 use trem_core::live::{LiveEvent, LiveStream};
-use trem_core::model::{ReportListItem, StationRecord};
+use trem_core::model::{Eew, ReportListItem, StationRecord};
 use trem_core::replay::{self, PollPlan, ReplayClock};
 use trem_core::report;
 use trem_core::shake::{self, ShakeReport};
-use trem_core::sse::LIVE_TOPICS;
+use trem_core::sse::{topic, LIVE_TOPICS};
 use trem_core::station::parse_stations;
+
+/// 喚醒 UI 重繪的回呼 —— 主執行緒與重播期間的即時監聽共用。
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// 資料 API 的請求逾時 —— 官方建議每個請求都設逾時。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -33,6 +40,8 @@ const REPORT_COUNT: u32 = 30;
 
 /// 重播每次輪詢的間隔 —— TREM-Lite `HTTP_TIMEOUT.LOOP` 是 1000 毫秒。
 const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
+/// 重播開始前這麼久之內發震的預警，仍算重播期間發生的新地震。
+const LIVE_EEW_GRACE_MS: u64 = 15_000;
 
 /// 饋送執行緒傳給 UI 的訊息。
 #[derive(Debug)]
@@ -55,6 +64,8 @@ pub enum FeedMessage {
     FileReplayStarted { start_ms: u64, total_secs: u64 },
     /// 重播結束；`report_id` 為 `None` 表示檔案重播。
     ReplayEnded { report_id: Option<String> },
+    /// 重播期間收到即時的新預警（真的地震）—— UI 要切回即時。
+    LiveEew(Vec<Eew>),
 }
 
 /// UI 傳給饋送執行緒的命令。
@@ -77,9 +88,10 @@ impl Feed {
     ///
     /// `wake` 在每次送出訊息後被呼叫 —— 傳 `egui::Context::request_repaint`
     /// 就能讓 UI 在有新資料時立刻重畫，而不必固定輪詢。
-    pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let (commands, command_rx) = unbounded_channel();
+        let wake: Wake = Arc::new(wake);
         std::thread::Builder::new()
             .name("trem-feed".to_string())
             .spawn(move || {
@@ -123,11 +135,7 @@ impl Feed {
 }
 
 /// 饋送主迴圈：即時串流與重播之間切換。
-async fn run<F: Fn() + Send + 'static>(
-    tx: &Sender<FeedMessage>,
-    wake: &F,
-    mut commands: UnboundedReceiver<FeedCommand>,
-) {
+async fn run(tx: &Sender<FeedMessage>, wake: &Wake, mut commands: UnboundedReceiver<FeedCommand>) {
     let http = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
         Ok(http) => http,
         Err(error) => {
@@ -197,10 +205,10 @@ struct ReplayRequest {
 }
 
 /// 維持即時 SSE 串流，直到收到重播命令或無法繼續。
-async fn run_live<F: Fn() + Send + 'static>(
+async fn run_live(
     http: &reqwest::Client,
     tx: &Sender<FeedMessage>,
-    wake: &F,
+    wake: &Wake,
     commands: &mut UnboundedReceiver<FeedCommand>,
 ) -> LiveOutcome {
     let mut live = match LiveStream::new(LIVE_TOPICS.to_vec(), Mode::Live) {
@@ -284,6 +292,59 @@ impl ReplaySession {
     }
 }
 
+/// 離開作用域時自動取消背景任務。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 重播期間在背景聽即時 EEW；真的出現新預警就送出快照並結束。
+///
+/// 連線當下的快照可能含重播前就存在的舊預警，所以用「沒見過的 id + 發震時間
+/// 在重播開始前後」判斷是不是重播期間才發生的新地震。
+async fn watch_live_eew(tx: Sender<FeedMessage>, wake: Wake, started_real_ms: u64) {
+    let mut live = match LiveStream::new(vec![topic::EEW], Mode::Live) {
+        Ok(live) => live,
+        Err(error) => {
+            log::warn!("重播期間的即時預警監聽建立失敗：{error}");
+            return;
+        }
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        match live.next().await {
+            LiveEvent::Connected { .. } => {}
+            LiveEvent::Reconnecting { delay, .. } => tokio::time::sleep(delay).await,
+            LiveEvent::Event(Event::Eew(list)) => {
+                let mut fresh = false;
+                for eew in &list {
+                    if eew.author != EEW_AUTHOR || eew.eq.time == 0 {
+                        continue;
+                    }
+                    if !seen.insert(eew.id.clone()) {
+                        continue;
+                    }
+                    // 重播前就存在的舊預警不算，只有重播開始前後才發震的才算新地震。
+                    if Status::from_code(eew.status) != Status::Cancel
+                        && eew.eq.time.saturating_add(LIVE_EEW_GRACE_MS) >= started_real_ms
+                    {
+                        fresh = true;
+                    }
+                }
+                if fresh {
+                    let _ = tx.send(FeedMessage::LiveEew(list));
+                    wake();
+                    return;
+                }
+            }
+            LiveEvent::Event(_) => {}
+        }
+    }
+}
+
 /// 重播跑完的原因。
 enum ReplayOutcome {
     /// 停止或到期，回到即時串流。
@@ -293,14 +354,20 @@ enum ReplayOutcome {
 }
 
 /// 依重播時鐘每秒輪詢 archive，直到停止、切換報告或滿 600 秒。
-async fn run_replay<F: Fn() + Send + 'static>(
+async fn run_replay(
     http: &reqwest::Client,
     tx: &Sender<FeedMessage>,
-    wake: &F,
+    wake: &Wake,
     commands: &mut UnboundedReceiver<FeedCommand>,
     mut session: ReplaySession,
 ) -> ReplayOutcome {
     let replay_clock = ReplayClock::new(session.start_ms, session.local_ms);
+    // 重播期間仍在背景聽即時 EEW，真的發生新地震才能切回即時。
+    let _watcher = AbortOnDrop(tokio::spawn(watch_live_eew(
+        tx.clone(),
+        Arc::clone(wake),
+        clock::now_millis(),
+    )));
     loop {
         let local = clock::now_millis();
         if replay_clock.expired(local) {
@@ -352,15 +419,21 @@ enum FileOutcome {
 }
 
 /// 依序播放 `replay/` 的影格，每秒一格，直到播完、停止或切換報告。
-async fn run_file_replay<F: Fn() + Send + 'static>(
+async fn run_file_replay(
     tx: &Sender<FeedMessage>,
-    wake: &F,
+    wake: &Wake,
     commands: &mut UnboundedReceiver<FeedCommand>,
     frames: &[(u64, PathBuf)],
 ) -> FileOutcome {
     let Some(&(start_ms, _)) = frames.first() else {
         return FileOutcome::Done;
     };
+    // 檔案重播期間同樣在背景聽即時 EEW。
+    let _watcher = AbortOnDrop(tokio::spawn(watch_live_eew(
+        tx.clone(),
+        Arc::clone(wake),
+        clock::now_millis(),
+    )));
     let _ = tx.send(FeedMessage::FileReplayStarted {
         start_ms,
         total_secs: frames.len() as u64,
