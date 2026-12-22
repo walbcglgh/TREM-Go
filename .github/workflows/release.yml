@@ -29,12 +29,19 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             asset: TREM-Go-linux-x86_64.tar.gz
+            out: target/release
           - os: windows-latest
             target: windows-x86_64
             asset: TREM-Go-windows-x86_64.zip
-          - os: macos-15
+            out: target/release
+          # arm64 的 macOS runner（macos-15、macos-26、macos-latest）常常排隊
+          # 超過 15 分鐘被取消；Intel 的 pool 可以馬上排到，所以在 Intel runner
+          # 上交叉編譯 aarch64-apple-darwin（Xcode 的連結器本身就支援 arm64）。
+          - os: macos-15-intel
             target: darwin-aarch64
+            rust_target: aarch64-apple-darwin
             asset: TREM-Go-darwin-aarch64.tar.gz
+            out: target/aarch64-apple-darwin/release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,18 +73,22 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Add Rust target
+        if: matrix.rust_target != ''
+        run: rustup target add ${{ matrix.rust_target }}
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release -p trem-go
+        run: cargo build --release -p trem-go ${{ matrix.rust_target != '' && format('--target {0}', matrix.rust_target) || '' }}
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Push-Location target/release
+          Push-Location ${{ matrix.out }}
           Compress-Archive -Path trem-go.exe -DestinationPath "../../dist/${{ matrix.asset }}"
           Pop-Location
 
@@ -85,7 +96,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          tar -czf "dist/${{ matrix.asset }}" -C target/release trem-go
+          tar -czf "dist/${{ matrix.asset }}" -C ${{ matrix.out }} trem-go
 
       # Windows 安裝程式（Inno Setup，免管理員、裝到使用者目錄）。
       - name: Installer (Windows)
