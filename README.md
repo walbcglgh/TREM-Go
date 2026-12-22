@@ -1,25 +1,50 @@
-# TREM-Go
+<p align="center">
+  <img src="crates/trem-go/assets/logo.png" width="112" alt="TREM-Go 標誌">
+</p>
 
-以 Rust 重寫的臺灣即時地震監測桌面軟體。介面與音效沿用 [TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri)（舊版、已停止維護）的設計，
-資料邏輯與功能對齊 [TREM-Lite](https://github.com/ExpTechTW/TREM-Lite)。
+<h1 align="center">TREM-Go</h1>
+
+<p align="center">
+  以 Rust 重寫的臺灣即時地震監測桌面軟體。<br>
+  介面與音效沿用 <a href="https://github.com/ExpTechTW/TREM-Tauri">TREM-Tauri</a>，資料邏輯與功能對齊 <a href="https://github.com/ExpTechTW/TREM-Lite">TREM-Lite</a>。
+</p>
+
+<p align="center">
+  <a href="https://github.com/walbcglgh/TREM-Go/actions/workflows/ci.yml"><img src="https://github.com/walbcglgh/TREM-Go/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/walbcglgh/TREM-Go/releases"><img src="https://img.shields.io/github/v/release/walbcglgh/TREM-Go?label=release&color=2f6f9f" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/walbcglgh/TREM-Go?color=2f6f9f" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-2f6f9f" alt="Platform">
+</p>
 
 > [!NOTE]
-> 早期開發階段（目前版本 v0.1.6），功能與設定可能變動。
+> 目前版本 **v0.1.6**，仍在早期開發階段，功能與設定可能變動。
+
+## 為什麼是 TREM-Go
+
+- **原生桌面程式**：以 egui／eframe 自繪介面，不用 WebView、不需要 Node.js 或瀏覽器引擎，啟動快、單一執行檔即可執行。
+- **完整的地震監測功能**：測站即時震動、震度速報、強震即時警報、地震報告、P／S 波走時與震度預估一應俱全。
+- **自繪向量地圖**：測站震度、波前圓、S 波影響範圍、震央標記、偵測框與 RTS 地震波前都直接畫在向量地圖上，縮放不失真。
+- **本地機器學習**：震度預估（GMM）與震度分類（CLF）兩個 ONNX 模型以純 Rust 在本地推論，資料不離機、不需額外執行環境。
+- **可重播**：地震報告可依重播時鐘重新取得資料重播，也支援把影格檔放進資料夾逐秒播放，方便檢討與教學。
+- **簽章驗證的自動更新**：更新清單與壓縮檔以 minisign 驗簽，背景下載、解壓、安靜時自動重啟。
+- **開源**：AGPL-3.0-only，資料層（`trem-core`）與 headless CLI（`trem-cli`）可單獨使用。
 
 ## 功能
 
-- **即時地震資訊**：測站即時震動、震度速報、強震即時警報、地震報告
-- **強震即時警報**：只收 CWA、報數遞增才更新、240 秒逾時、取消 60 秒結束、多場輪播
-- **地圖**：自繪向量地圖、測站震度、波前圓、S 波影響範圍、震央叉叉、偵測框、RTS 地震波前、所在地標記
-- **地震學運算**：P/S 走時表、衰減預估、ML 震度預估（TDN-IntensityGMM）、ML 震度機率（TDN-IntensityCLF）
-- **音效與通知**：舊版 Tauri 音效、RTS 測站音效（PGA／震度門檻）、桌面通知、視窗焦點／置頂／閃爍
-- **地震報告**：近期報告（預設三筆，可向下展開並捲動）、明細、縣市震度與地圖點位、HTTP 重播（最長 600 秒）、網頁連結、複製摘要
-- **檔案重播**：讀取本機 `replay/` 影格檔（每秒一格，播完自動回到即時）
-- **介面**：左上角房子按鈕回到臺灣全圖、固定顯示震度分級、所在地以定位圖釘標記、內建 SVG 標誌
-- **設定視窗**：獨立視窗，一般／警報／音效／狀態／關於五頁；所在地以搜尋下拉式選擇，狀態頁以綠／紅小圓顯示連線情形
-- **桌面整合**：子母畫面（PiP）、系統匣、開機自啟、單一實例
-- **自動更新**：`latest.json` + minisign 驗簽、背景下載壓縮檔並解壓替換執行檔、安靜時自動重啟
-- **headless CLI**：`trem-cli`
+| 類別 | 內容 |
+|---|---|
+| 即時資訊 | 測站即時震動、震度速報、強震即時警報、地震報告 |
+| 強震即時警報 | 只收 CWA、報數遞增才更新、240 秒逾時、取消 60 秒結束、多場輪播 |
+| 地圖 | 自繪向量地圖、測站震度、波前圓、S 波影響範圍、震央叉叉、偵測框、RTS 地震波前、所在地定位圖釘 |
+| 地震學運算 | P／S 走時表、衰減預估、ML 震度預估（TDN-IntensityGMM）、ML 震度機率（TDN-IntensityCLF） |
+| 音效與通知 | 舊版 Tauri 音效、RTS 測站音效（PGA／震度門檻）、桌面通知、視窗焦點／置頂／閃爍 |
+| 地震報告 | 近期報告（預設三筆，可展開並捲動）、明細、縣市震度與地圖點位、重播（最長 600 秒）、網頁連結、複製摘要 |
+| 檔案重播 | 讀取本機 `replay/` 影格檔，每秒一格，播完自動回到即時 |
+| 介面 | 左上角房子按鈕回到臺灣全圖、固定顯示震度分級、所在地定位圖釘、內建 SVG 標誌 |
+| 設定視窗 | 獨立視窗，一般／警報／音效／狀態／關於五頁；所在地以搜尋下拉式選擇，狀態頁以綠／紅小圓顯示連線情形 |
+| 桌面整合 | 子母畫面（PiP）、系統匣、開機自啟、單一實例 |
+| 自動更新 | 簽章驗證、背景下載並解壓替換執行檔、安靜時自動重啟 |
+| 命令列工具 | `trem-cli`：連線串流、測站清單、地震報告、震度換算 |
 
 ## 下載
 
@@ -33,7 +58,18 @@
 | Linux x86_64 | `TREM-Go-linux-x86_64.tar.gz` |
 
 Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Programs\TREM-Go`，會建立開始功能表與桌面捷徑並附解除安裝。
-免安裝版解壓縮後直接執行 `trem-go.exe` 即可。macOS 沒有 `.dmg`，解壓縮後執行 `trem-go`。
+免安裝版解壓縮後直接執行 `trem-go.exe` 即可。macOS 沒有 `.dmg`，解壓縮後執行 `trem-go`（首次開啟需手動允許，見[目前限制](#目前限制)）。
+
+每個平台的壓縮檔都附有 `.sig` 簽章檔，Release 也提供 `latest.json` 更新清單。
+
+## 快速開始
+
+第一次啟動就會連上資料服務並開始顯示即時資訊，不需要任何設定。常用操作：
+
+- **左上角房子按鈕**：把地圖歸位到臺灣全圖。
+- **左上角齒輪按鈕**：開啟設定視窗（所在地、警報行為、音效、更新等）。
+- **右側地震報告**：點開看明細、縣市震度與地圖點位，或按「重播」重新體驗整場地震。
+- **右側黃色膠囊**：重播中時顯示進度，右邊的正方形按鈕可隨時停止。
 
 ## 設定檔
 
@@ -70,7 +106,12 @@ Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Prog
 
 ### 地震報告重播
 
-在報告明細按「重播」會從發震前 5 秒開始，依重播時鐘取得資料，最長 600 秒；右側黃色膠囊顯示「重播中…」，按右邊的正方形停止按鈕可隨時結束，或切換到另一份報告。重播時左下角時間會改成重播時鐘並以黃色顯示；重播中的預警不會移動地圖，若中途真的發生地震（收到即時新預警），會自動停止重播、切回即時時間與真實預警。
+在報告明細按「重播」會從發震前 5 秒開始，依重播時鐘取得資料，最長 600 秒。右側黃色膠囊顯示「重播中…」，按右邊的正方形停止按鈕可隨時結束，或切換到另一份報告。
+
+- 重播時左下角時間會改成重播時鐘，並以黃色顯示。
+- 重播中的預警不會移動地圖，避免畫面突然被縮放到預警範圍。
+- 重播期間仍會在背景監聽即時預警：若中途真的發生地震，會自動停止重播、切回即時時間（白字）與真實預警。
+- 重播結束（播滿 600 秒、手動停止或播完）直接回到待機狀態，不另跳提示。
 
 ### 檔案重播
 
@@ -88,11 +129,47 @@ Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Prog
 
 ## 架構
 
+```text
+crates/
+├── trem-core/   資料層：即時資料串流、震度換算、地震學工具（不含 UI 依賴）
+├── trem-cli/    headless 命令列工具
+└── trem-go/     egui／eframe 桌面程式（地圖、卡片、音效、設定視窗、自動更新）
+```
+
 | crate | 用途 |
 |---|---|
 | `trem-core` | 資料層：即時資料串流、震度換算、地震學工具（不含 UI 依賴） |
 | `trem-cli` | headless CLI |
-| `trem-go` | egui/eframe 桌面程式 |
+| `trem-go` | egui／eframe 桌面程式 |
+
+## 從原始碼建置
+
+需要 Rust 1.95 以上（專案以 `stable` 工具鏈開發與測試）。
+
+```sh
+git clone https://github.com/walbcglgh/TREM-Go.git
+cd TREM-Go
+cargo build --release -p trem-go
+```
+
+Linux 需要 X11／Wayland、OpenGL 與 ALSA 的開發套件，例如 Debian／Ubuntu：
+
+```sh
+sudo apt-get install -y --no-install-recommends \
+  libxkbcommon-dev libwayland-dev \
+  libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+  libgl1-mesa-dev libegl1-mesa-dev \
+  libasound2-dev
+```
+
+建置完成的執行檔位於 `target/release/`。命令列工具 `trem-cli` 可以這樣用：
+
+```sh
+cargo run -p trem-cli -- stream --limit 5   # 訂閱即時串流，收 5 個事件後結束
+cargo run -p trem-cli -- reports --limit 3  # 列出最近的地震報告
+cargo run -p trem-cli -- stations           # 列出測站清單
+cargo run -p trem-cli -- info               # 版本、震度換算範例
+```
 
 ## 開發與發佈
 
@@ -113,7 +190,7 @@ Windows 另以 Inno Setup（[`packaging/windows/trem-go.iss`](packaging/windows/
 `crates/trem-go/src/config.rs` 的 `UPDATE_PUBKEY`，私鑰設為 Actions secret `TAURI_SIGNING_PRIVATE_KEY`
 （有密碼再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
 
-## 資料授權與來源標示
+## 資料來源與授權
 
 **資料來源：ExpTech Studio TREM（<https://exptech.dev>）**
 
