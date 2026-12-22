@@ -47,7 +47,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let config = config::Config::load();
-    // 先記住執行檔路徑，再套用背景下載的更新（驗簽、解壓、換執行檔）。
+    // 先記住執行檔路徑，再套用先前下載好的更新（驗簽、解壓、換執行檔）。
     // 換成功後立刻重新啟動，讓新版執行檔真正生效。
     update::remember_current_exe();
     if update::apply_staged(&config.update) {

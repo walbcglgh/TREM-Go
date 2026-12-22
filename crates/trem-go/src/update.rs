@@ -1,8 +1,9 @@
-//! 自動更新 —— 對齊 TREM-Lite `update.ts` 與 `updater.rs`。
+//! 更新 —— 對齊 TREM-Lite 的更新流程，但改成手動檢查。
 //!
-//! 背景每 5 分鐘檢查 GitHub Releases 的 `latest.json`（Tauri updater 格式）。
-//! 有新版且設定了 minisign 公鑰時，下載對應平台的執行檔到快取目錄、驗簽章、
-//! 寫下版本檔；下次啟動前由 [`apply_staged`] 換掉目前的執行檔。
+//! 不在背景自動檢查或下載：使用者在「設定 → 更新」按「檢查更新」才會去抓
+//! GitHub Releases 的 `latest.json`（Tauri updater 格式）；有新版本時先問要不要
+//! 下載，確認後才下載對應平台的壓縮檔、驗 minisign 簽章、解壓並寫下版本檔，
+//! 下次啟動或重新啟動前由 [`apply_staged`] 換掉目前的執行檔。
 //!
 //! 下載完成後，UI 在「安靜」時（沒有預警、測站觸發、重播，且最後事件已過
 //! 5 分鐘）自動重新啟動；或由使用者按提示立即重啟。
@@ -17,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::Duration;
-
-/// 多久檢查一次更新（與 TREM-Lite 相同）。
-pub const CHECK_EVERY: Duration = Duration::from_secs(300);
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// 最後事件過多久才算安靜。
 pub const QUIET_MS: u64 = 5 * 60 * 1_000;
@@ -42,21 +41,39 @@ pub struct PlatformRelease {
 /// 更新器傳給 UI 的狀態。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateEvent {
-    /// 有新版本，開始下載。
+    /// 開始檢查有沒有新版本。
+    Checking,
+    /// 已經是最新版。
+    UpToDate { current: String },
+    /// 有新版本可以下載 —— 等使用者確認後才下載。
+    Available { version: String },
+    /// 開始下載更新。
     Downloading { version: String },
     /// 下載完成、驗簽通過，下次啟動會套用。
     Staged { version: String },
+    /// 檢查或下載失敗。
+    Failed { what: &'static str, reason: String },
 }
 
-/// 背景更新器。
+/// UI 傳給更新執行緒的命令。
+enum UpdateCommand {
+    /// 只檢查有沒有新版本（抓 `latest.json`，不下載）。
+    Check,
+    /// 下載上次檢查到的新版本。
+    Download,
+}
+
+/// 更新執行緒 —— 只在 UI 要求時才動作。
 pub struct Updater {
+    commands: UnboundedSender<UpdateCommand>,
     rx: Receiver<UpdateEvent>,
 }
 
 impl Updater {
-    /// 啟動背景更新執行緒。
+    /// 啟動更新執行緒（閒置等待命令，不會自己連網）。
     pub fn spawn(config: UpdateConfig, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (commands, command_rx) = unbounded_channel();
         std::thread::Builder::new()
             .name("trem-update".to_string())
             .spawn(move || {
@@ -66,10 +83,20 @@ impl Updater {
                 else {
                     return;
                 };
-                runtime.block_on(run(&config, &tx, &wake));
+                runtime.block_on(run(&config, &tx, &wake, command_rx));
             })
             .expect("無法啟動更新執行緒");
-        Self { rx }
+        Self { commands, rx }
+    }
+
+    /// 請更新執行緒檢查有沒有新版本。
+    pub fn check(&self) {
+        let _ = self.commands.send(UpdateCommand::Check);
+    }
+
+    /// 請更新執行緒下載上次檢查到的新版本。
+    pub fn download(&self) {
+        let _ = self.commands.send(UpdateCommand::Download);
     }
 
     /// 把目前為止收到的更新狀態全部取出。
@@ -245,37 +272,96 @@ fn clear_staged(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("version"));
 }
 
-async fn run<F: Fn() + Send + 'static>(config: &UpdateConfig, tx: &Sender<UpdateEvent>, wake: &F) {
-    if !config.enabled {
-        return;
-    }
-    let Ok(http) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return;
-    };
-    let Ok(download) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-    else {
-        return;
-    };
-    loop {
-        if let Err(reason) = check_once(&http, &download, config, tx).await {
-            log::warn!("檢查更新失敗：{reason}");
-        }
+async fn run<F: Fn() + Send>(
+    config: &UpdateConfig,
+    tx: &Sender<UpdateEvent>,
+    wake: &F,
+    mut commands: UnboundedReceiver<UpdateCommand>,
+) {
+    let client = |timeout: Duration| reqwest::Client::builder().timeout(timeout).build();
+    let (Ok(http), Ok(download)) = (
+        client(Duration::from_secs(15)),
+        client(Duration::from_secs(30)),
+    ) else {
+        let _ = tx.send(UpdateEvent::Failed {
+            what: "檢查更新",
+            reason: "無法建立 HTTP 客戶端".to_string(),
+        });
         wake();
-        tokio::time::sleep(CHECK_EVERY).await;
+        return;
+    };
+    let mut pending: Option<(String, PlatformRelease)> = None;
+    while let Some(command) = commands.recv().await {
+        match command {
+            UpdateCommand::Check => {
+                let _ = tx.send(UpdateEvent::Checking);
+                wake();
+                match check_once(&http, config).await {
+                    Ok(CheckOutcome::UpToDate { current }) => {
+                        pending = None;
+                        let _ = tx.send(UpdateEvent::UpToDate { current });
+                    }
+                    Ok(CheckOutcome::Available { version, release }) => {
+                        pending = Some((version.clone(), release));
+                        let _ = tx.send(UpdateEvent::Available { version });
+                    }
+                    Ok(CheckOutcome::Staged { version }) => {
+                        pending = None;
+                        let _ = tx.send(UpdateEvent::Staged { version });
+                    }
+                    Err(reason) => {
+                        pending = None;
+                        log::warn!("檢查更新失敗：{reason}");
+                        let _ = tx.send(UpdateEvent::Failed {
+                            what: "檢查更新",
+                            reason,
+                        });
+                    }
+                }
+                wake();
+            }
+            UpdateCommand::Download => {
+                let Some((version, release)) = pending.take() else {
+                    continue;
+                };
+                let _ = tx.send(UpdateEvent::Downloading {
+                    version: version.clone(),
+                });
+                wake();
+                match download_once(&download, config, &version, &release).await {
+                    Ok(()) => {
+                        log::info!("更新 {version} 已下載並驗簽完成，下次啟動時套用");
+                        let _ = tx.send(UpdateEvent::Staged { version });
+                    }
+                    Err(reason) => {
+                        log::warn!("下載更新失敗：{reason}");
+                        let _ = tx.send(UpdateEvent::Failed {
+                            what: "下載更新",
+                            reason,
+                        });
+                    }
+                }
+                wake();
+            }
+        }
     }
 }
 
-async fn check_once(
-    http: &reqwest::Client,
-    download: &reqwest::Client,
-    config: &UpdateConfig,
-    tx: &Sender<UpdateEvent>,
-) -> Result<(), String> {
+/// 檢查的結果。
+enum CheckOutcome {
+    /// 已經是最新版。
+    UpToDate { current: String },
+    /// 有新版本可以下載。
+    Available {
+        version: String,
+        release: PlatformRelease,
+    },
+    /// 這個版本先前已經下載好了，等重新啟動。
+    Staged { version: String },
+}
+
+/// 只抓更新清單比對版本，不下載任何檔案。
+async fn check_once(http: &reqwest::Client, config: &UpdateConfig) -> Result<CheckOutcome, String> {
     let text = http
         .get(&config.endpoint)
         .send()
@@ -287,33 +373,37 @@ async fn check_once(
         .await
         .map_err(|error| error.to_string())?;
     let manifest: Manifest = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    if !is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
-        return Ok(());
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    if !is_newer(&manifest.version, &current) {
+        return Ok(CheckOutcome::UpToDate { current });
     }
     let Some(key) = platform_key() else {
-        return Ok(());
+        return Err("這個平台沒有對應的更新檔".to_string());
     };
-    let Some(release) = manifest.platforms.get(key) else {
-        log::info!("更新 {} 沒有 {key} 的檔案", manifest.version);
-        return Ok(());
+    let Some(release) = manifest.platforms.get(key).cloned() else {
+        return Err(format!("新版本 {} 沒有這個平台的檔案", manifest.version));
     };
+    if config.pubkey.trim().is_empty() {
+        return Err("沒有設定更新用的公鑰，無法驗證更新檔".to_string());
+    }
     if staged_version().as_deref() == Some(manifest.version.as_str()) {
-        let _ = tx.send(UpdateEvent::Staged {
+        return Ok(CheckOutcome::Staged {
             version: manifest.version,
         });
-        return Ok(());
     }
-    if config.pubkey.trim().is_empty() {
-        log::warn!(
-            "發現新版本 {}，但設定檔的 [update] pubkey 尚未設定，不下載",
-            manifest.version
-        );
-        return Ok(());
-    }
+    Ok(CheckOutcome::Available {
+        version: manifest.version,
+        release,
+    })
+}
 
-    let _ = tx.send(UpdateEvent::Downloading {
-        version: manifest.version.clone(),
-    });
+/// 下載、驗簽並暫存更新檔；失敗時不留下半套檔案。
+async fn download_once(
+    download: &reqwest::Client,
+    config: &UpdateConfig,
+    version: &str,
+    release: &PlatformRelease,
+) -> Result<(), String> {
     let bytes = download
         .get(&release.url)
         .send()
@@ -328,12 +418,7 @@ async fn check_once(
     // 先確認壓縮檔裡真的有可執行檔，壞檔不要留在快取裡。
     extract_binary(&bytes)?;
     let dir = staging_dir().ok_or("找不到快取目錄")?;
-    stage(&dir, &manifest.version, &release.signature, &bytes)?;
-    log::info!("更新 {} 已下載並驗簽完成，下次啟動時套用", manifest.version);
-    let _ = tx.send(UpdateEvent::Staged {
-        version: manifest.version,
-    });
-    Ok(())
+    stage(&dir, version, &release.signature, &bytes)
 }
 
 /// 啟動時套用已下載的更新：驗簽、解壓、換掉目前的執行檔，失敗就照常啟動舊版。
@@ -343,9 +428,6 @@ pub fn apply_staged(config: &UpdateConfig) -> bool {
     // 清掉上次更新留下的舊執行檔（Windows 改名後當下刪不掉）。
     if let Some(exe) = exe_path() {
         let _ = std::fs::remove_file(exe.with_extension("old"));
-    }
-    if !config.enabled {
-        return false;
     }
     let Some(dir) = staging_dir() else {
         return false;

@@ -48,18 +48,19 @@ pub struct BehaviorConfig {
     pub start_with_system: bool,
 }
 
-/// 自動更新用的 minisign 公鑰（base64）。
+/// 更新用的 minisign 公鑰（base64）。
 ///
 /// 對應 GitHub Actions 的 `TAURI_SIGNING_PRIVATE_KEY`。公鑰可以公開，
-/// 直接內建讓自動更新開箱可用；換金鑰時要同步更新這裡。
+/// 直接內建讓更新功能開箱可用；換金鑰時要同步更新這裡。
 pub const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZBQkYyMUM4RkJDQkRBQ0MKUldUTTJzdjd5Q0cvK2xuOHFmbmZpVTRJd0lxcFZITy90QWRIRXozeXJkQzhqRGNMTzZEaU9oMUIK";
 
-/// 自動更新設定。
+/// 更新設定。
+///
+/// 更新只在使用者到「設定 → 更新」按「檢查更新」並確認下載後才會動作，
+/// 不會在背景自動檢查或下載。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
-    /// 背景檢查並下載更新。
-    pub enabled: bool,
     /// 下載完成後，安靜時自動重新啟動以套用更新。
     pub auto_restart: bool,
     /// 更新清單網址（Tauri updater 格式的 `latest.json`）。
@@ -105,7 +106,6 @@ impl Default for BehaviorConfig {
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
             auto_restart: true,
             endpoint: "https://github.com/walbcglgh/TREM-Go/releases/latest/download/latest.json"
                 .to_string(),
@@ -212,7 +212,6 @@ mod tests {
         assert!(config.behavior.show_pip);
         assert!(config.behavior.close_to_tray);
         assert!(!config.behavior.start_with_system);
-        assert!(config.update.enabled);
         assert!(config.update.auto_restart);
         assert!(config.update.endpoint.ends_with("/latest.json"));
         assert_eq!(config.update.pubkey, UPDATE_PUBKEY);

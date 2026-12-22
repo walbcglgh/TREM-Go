@@ -131,15 +131,17 @@ enum SettingsTab {
     Alerts,
     Audio,
     Status,
+    Update,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Alerts,
         Self::Audio,
         Self::Status,
+        Self::Update,
         Self::About,
     ];
 
@@ -149,7 +151,38 @@ impl SettingsTab {
             Self::Alerts => "警報",
             Self::Audio => "音效",
             Self::Status => "狀態",
+            Self::Update => "更新",
             Self::About => "關於",
+        }
+    }
+}
+
+/// 「更新」頁的狀態。
+#[derive(Debug, Clone, Default)]
+enum UpdateState {
+    /// 還沒檢查過。
+    #[default]
+    Idle,
+    /// 正在檢查有沒有新版本。
+    Checking,
+    /// 已經是最新版。
+    UpToDate { current: String },
+    /// 有新版本，等使用者決定要不要下載。
+    Available { version: String },
+    /// 正在下載更新。
+    Downloading { version: String },
+    /// 下載完成、等待重新啟動套用。
+    Staged { version: String },
+    /// 檢查或下載失敗。
+    Failed { what: &'static str, reason: String },
+}
+
+impl UpdateState {
+    /// 已下載完成、等待重新啟動的版本。
+    fn staged(&self) -> Option<&str> {
+        match self {
+            Self::Staged { version } => Some(version),
+            _ => None,
         }
     }
 }
@@ -237,10 +270,10 @@ pub struct TremGo {
     pip_dismissed_for: Option<String>,
     /// 進行中的地震報告重播（沒有就是即時模式）。
     replay: Option<ReplayUi>,
-    /// 背景更新器。
+    /// 更新器。
     updater: update::Updater,
-    /// 已下載完成、等待重新啟動的更新版本。
-    update_staged: Option<String>,
+    /// 「更新」頁的狀態（也包含已下載完成、等待重新啟動的版本）。
+    update_state: UpdateState,
     /// 最後一個資料事件的時間（毫秒）—— 判斷更新重啟的安靜時段。
     last_event_ms: u64,
     /// 報告列表是否展開顯示全部。
@@ -320,7 +353,7 @@ impl TremGo {
             pip_dismissed_for: None,
             replay: None,
             updater,
-            update_staged: None,
+            update_state: UpdateState::Idle,
             last_event_ms: clock::now_millis(),
             reports_expanded: false,
             copied_at: None,
@@ -429,13 +462,22 @@ impl TremGo {
         }
         for event in self.updater.drain() {
             match event {
+                UpdateEvent::Checking => self.update_state = UpdateState::Checking,
+                UpdateEvent::UpToDate { current } => {
+                    self.update_state = UpdateState::UpToDate { current };
+                }
+                UpdateEvent::Available { version } => {
+                    self.update_state = UpdateState::Available { version };
+                }
                 UpdateEvent::Downloading { version } => {
-                    self.notice = Some(format!("發現新版本 {version}，背景下載中…"));
+                    self.update_state = UpdateState::Downloading { version };
                 }
                 UpdateEvent::Staged { version } => {
-                    self.notice = Some(format!("更新 {version} 已下載，下次啟動時套用"));
-                    self.update_staged = Some(version);
+                    self.update_state = UpdateState::Staged { version };
                     self.last_event_ms = clock::now_millis();
+                }
+                UpdateEvent::Failed { what, reason } => {
+                    self.update_state = UpdateState::Failed { what, reason };
                 }
             }
         }
@@ -555,7 +597,7 @@ impl TremGo {
 
     /// 更新已就緒且安靜時自動重新啟動（TREM-Lite `update.ts`）。
     fn check_update_restart(&mut self) {
-        if self.update_staged.is_none() || !self.config.update.auto_restart {
+        if self.update_state.staged().is_none() || !self.config.update.auto_restart {
             return;
         }
         self.ctx
@@ -1516,7 +1558,7 @@ impl TremGo {
                         self.stop_replay();
                     }
                     let mut restart = false;
-                    if let Some(version) = self.update_staged.as_deref() {
+                    if let Some(version) = self.update_state.staged() {
                         if update_pill(ui, version).clicked() {
                             restart = true;
                         }
@@ -2064,6 +2106,7 @@ impl TremGo {
                             SettingsTab::Alerts => self.settings_alerts(ui, changes),
                             SettingsTab::Audio => self.settings_audio(ui, changes),
                             SettingsTab::Status => self.settings_status(ui),
+                            SettingsTab::Update => self.settings_update(ui, changes),
                             SettingsTab::About => settings_about(ui),
                         }
                     });
@@ -2296,6 +2339,135 @@ impl TremGo {
         }
         ui.label(
             RichText::new("包含地震預警、地震報告與測站觸發音效。")
+                .font(theme::body(12.0))
+                .color(theme::MUTED),
+        );
+    }
+
+    /// 「更新」頁 —— 手動檢查更新，有新版本再問使用者要不要下載。
+    fn settings_update(&mut self, ui: &mut Ui, changes: &mut SettingsChanges) {
+        ui.label(
+            RichText::new("更新")
+                .font(theme::bold(20.0))
+                .color(theme::TEXT),
+        );
+        ui.add_space(12.0);
+
+        let checking = matches!(self.update_state, UpdateState::Checking);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("目前版本 {}", env!("CARGO_PKG_VERSION")))
+                    .font(theme::body(14.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(10.0);
+            let label = if checking {
+                "檢查中…"
+            } else {
+                "檢查更新"
+            };
+            let button = egui::Button::new(RichText::new(label).font(theme::body(14.0)));
+            if ui.add_enabled(!checking, button).clicked() {
+                self.update_state = UpdateState::Checking;
+                self.updater.check();
+            }
+        });
+        ui.add_space(10.0);
+
+        let state = self.update_state.clone();
+        match state {
+            UpdateState::Idle => {
+                ui.label(
+                    RichText::new("按「檢查更新」看看有沒有新版本。")
+                        .font(theme::body(13.0))
+                        .color(theme::MUTED),
+                );
+            }
+            UpdateState::Checking => {
+                ui.label(
+                    RichText::new("正在檢查更新…")
+                        .font(theme::body(13.0))
+                        .color(theme::MUTED),
+                );
+            }
+            UpdateState::UpToDate { current } => {
+                ui.label(
+                    RichText::new(format!("已經是最新版了（{current}）"))
+                        .font(theme::body(14.0))
+                        .color(theme::TEXT),
+                );
+            }
+            UpdateState::Available { version } => {
+                ui.label(
+                    RichText::new(format!("發現新版本 {version}，要下載嗎？"))
+                        .font(theme::body(14.0))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("下載").font(theme::body(14.0)))
+                        .clicked()
+                    {
+                        self.update_state = UpdateState::Downloading {
+                            version: version.clone(),
+                        };
+                        self.updater.download();
+                    }
+                    if ui
+                        .button(RichText::new("不要").font(theme::body(14.0)))
+                        .clicked()
+                    {
+                        self.update_state = UpdateState::Idle;
+                    }
+                });
+            }
+            UpdateState::Downloading { version } => {
+                ui.label(
+                    RichText::new(format!("正在下載更新 {version}…"))
+                        .font(theme::body(13.0))
+                        .color(theme::MUTED),
+                );
+            }
+            UpdateState::Staged { version } => {
+                ui.label(
+                    RichText::new(format!("更新 {version} 已下載完成，重新啟動即可套用。"))
+                        .font(theme::body(14.0))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(6.0);
+                if ui
+                    .button(RichText::new("立即重新啟動").font(theme::body(14.0)))
+                    .clicked()
+                {
+                    update::restart();
+                }
+            }
+            UpdateState::Failed { what, reason } => {
+                ui.label(
+                    RichText::new(format!("{what}失敗：{reason}"))
+                        .font(theme::body(13.0))
+                        .color(theme::WAVE_S_ALERT),
+                );
+            }
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("新版本只會在按下「下載」後才下載，不會在背景自動更新。")
+                .font(theme::body(12.0))
+                .color(theme::MUTED),
+        );
+        ui.add_space(8.0);
+        if setting_check(
+            ui,
+            &mut self.config.update.auto_restart,
+            "下載完成後，沒有地震事件時自動重新啟動以套用更新",
+        ) {
+            changes.save = true;
+        }
+        ui.label(
+            RichText::new("關閉時，下載完成後會在下次開啟程式時套用。")
                 .font(theme::body(12.0))
                 .color(theme::MUTED),
         );
