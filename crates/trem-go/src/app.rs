@@ -892,20 +892,25 @@ impl TremGo {
 
     /// 偵測框或 RTS 地震的替代波前（舊版 `box.js`、TREM-Lite `box.ts`）。
     ///
-    /// 有觸發測站時才畫，每 500 毫秒閃一次：
-    /// - `rts.eq` 沒有地震 → 畫觸發測站所在偵測框的線框，顏色依框內最高震度；
-    /// - `rts.eq` 有地震 → 不畫框，改畫每場地震的 S 波前圓與震央小點。
+    /// 有觸發測站時才畫：
+    /// - `rts.eq` 沒有地震 → 畫觸發測站所在偵測框的線框，每 500 毫秒閃一次，
+    ///   顏色依框內最高震度；
+    /// - `rts.eq` 有地震 → 不畫框，改畫每場地震的 S 波前圓與震央小點。這是
+    ///   測站推估的地震，不是官方預警，所以圓用虛線、並以 1 秒為間隔閃爍
+    ///   （亮 1 秒、暗 1 秒），避免民眾誤會。
     fn paint_boxes(&self, painter: &egui::Painter, rect: Rect) {
         let levels = self.box_levels();
         if levels.is_empty() {
             return;
         }
         let now = self.now_ms();
-        if !(now / 500).is_multiple_of(2) {
+        if !self.rts_eq.is_empty() {
+            if (now / 1_000).is_multiple_of(2) {
+                self.paint_eq_waves(painter, rect);
+            }
             return;
         }
-        if !self.rts_eq.is_empty() {
-            self.paint_eq_waves(painter, rect);
+        if !(now / 500).is_multiple_of(2) {
             return;
         }
         for area in boxes::all() {
@@ -944,7 +949,7 @@ impl TremGo {
             .all(|&[lon, lat]| wave.s > distance_km(eew.lat, eew.lon, lat, lon))
     }
 
-    /// `rts.eq` 的 S 波前圓與震央小點 —— 比 EEW 的圓淡（透明度 0.6）。
+    /// `rts.eq` 的 S 波前圓與震央小點 —— 測站推估的地震，圓用虛線、比 EEW 的圓淡（透明度 0.6）。
     fn paint_eq_waves(&self, painter: &egui::Painter, rect: Rect) {
         let now = self.now_ms();
         let mut levels = vec![0u8; self.rts_eq.len()];
@@ -999,7 +1004,7 @@ impl TremGo {
             let wave = self
                 .travel
                 .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
-            wavefront::paint_s_ring_colored(
+            wavefront::paint_s_ring_dashed(
                 painter, eq[0], eq[1], &wave, self.view, rect, color, 0.6,
             );
         }

@@ -131,8 +131,11 @@ pub fn paint_rings_at(
 }
 
 /// 只畫 S 波前圓，自訂顏色與透明度 —— RTS 地震的替代波前用。
+///
+/// 畫成虛線：這種地震是測站推估出來的，不是官方預警；虛線可避免被誤認成
+/// 預警的實線波前圓。
 #[allow(clippy::too_many_arguments)]
-pub fn paint_s_ring_colored(
+pub fn paint_s_ring_dashed(
     painter: &Painter,
     lat: f64,
     lon: f64,
@@ -152,7 +155,17 @@ pub fn paint_s_ring_colored(
         color.b(),
         (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
     );
-    painter.add(Shape::closed_line(points, Stroke::new(2.0, color)));
+    let stroke = Stroke::new(2.0, color);
+    // 一圈約 14 段虛線：每 7 個取樣點畫 5 點（4 段線）、空 3 段。
+    const DASH_POINTS: usize = 5;
+    const DASH_PERIOD: usize = 7;
+    let count = points.len();
+    for start in (0..count).step_by(DASH_PERIOD) {
+        let dash: Vec<Pos2> = (0..DASH_POINTS)
+            .map(|offset| points[(start + offset) % count])
+            .collect();
+        painter.add(Shape::line(dash, stroke));
+    }
 }
 
 /// 震央的叉叉 —— 紅叉加深色描邊，在亮底或暗底上都清楚。
