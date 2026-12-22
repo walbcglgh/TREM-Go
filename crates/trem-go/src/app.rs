@@ -47,6 +47,7 @@ const EEW_BODY_HEIGHT: f32 = 108.0;
 enum Connection {
     Connecting,
     Connected,
+    Replaying,
     Reconnecting { delay_secs: f32 },
 }
 
@@ -56,6 +57,7 @@ impl Connection {
         match self {
             Self::Connecting => "連線中…",
             Self::Connected => "已連線 Live",
+            Self::Replaying => "重播中（即時連線暫停）",
             Self::Reconnecting { .. } => "重新連線中",
         }
     }
@@ -70,21 +72,24 @@ impl Connection {
         }
     }
 
-    /// 狀態小圓的顏色：連上為綠，其餘為紅。
+    /// 狀態小圓的顏色：連上為綠，重播為灰，其餘為紅。
     fn status_color(&self) -> Color32 {
         match self {
             Self::Connected => theme::BOX[0],
+            Self::Replaying => theme::MUTED,
             _ => theme::ALERT,
         }
     }
 }
 
-/// 進行中的地震報告重播。
+/// 進行中的重播。
 struct ReplayUi {
-    /// 正在重播的報告編號。
-    report_id: String,
+    /// 正在重播的報告編號；檔案重播為 `None`。
+    report_id: Option<String>,
     /// 重播時鐘 —— 預警過期、取消超時都依它判斷。
     clock: ReplayClock,
+    /// 檔案重播的總秒數（影格數）；報告重播為 `None`。
+    file_total_secs: Option<u64>,
 }
 
 /// 一個測站。
@@ -397,8 +402,14 @@ impl TremGo {
                     self.last_event_ms = clock::now_millis();
                     self.apply_shake(report);
                 }
+                FeedMessage::FileReplayStarted {
+                    start_ms,
+                    total_secs,
+                } => {
+                    self.enter_file_replay(start_ms, total_secs);
+                }
                 FeedMessage::ReplayEnded { report_id, expired } => {
-                    self.on_replay_ended(&report_id, expired);
+                    self.on_replay_ended(report_id.as_deref(), expired);
                 }
             }
         }
@@ -450,10 +461,23 @@ impl TremGo {
     /// 進入重播：記住重播時鐘並清掉即時資料。
     fn enter_replay(&mut self, report_id: String, start_ms: u64) {
         self.replay = Some(ReplayUi {
-            report_id,
+            report_id: Some(report_id),
             clock: ReplayClock::new(start_ms, clock::now_millis()),
+            file_total_secs: None,
         });
         self.reset_live_state();
+        self.connection = Connection::Replaying;
+    }
+
+    /// 進入檔案重播（啟動時在 `replay/` 找到影格）。
+    fn enter_file_replay(&mut self, start_ms: u64, total_secs: u64) {
+        self.replay = Some(ReplayUi {
+            report_id: None,
+            clock: ReplayClock::new(start_ms, clock::now_millis()),
+            file_total_secs: Some(total_secs),
+        });
+        self.reset_live_state();
+        self.connection = Connection::Replaying;
     }
 
     /// 離開重播：回到即時模式，等待串流重連。
@@ -468,7 +492,7 @@ impl TremGo {
         if self
             .replay
             .as_ref()
-            .is_some_and(|replay| replay.report_id == report_id)
+            .is_some_and(|replay| replay.report_id.as_deref() == Some(report_id))
         {
             self.stop_replay();
             return;
@@ -494,13 +518,14 @@ impl TremGo {
         }
     }
 
-    /// 背景回報重播結束（到期或停止）。
-    fn on_replay_ended(&mut self, report_id: &str, expired: bool) {
-        if self
-            .replay
-            .as_ref()
-            .is_none_or(|replay| replay.report_id != report_id)
-        {
+    /// 背景回報重播結束（到期、停止或檔案播完）。
+    fn on_replay_ended(&mut self, report_id: Option<&str>, expired: bool) {
+        let matches = match (&self.replay, report_id) {
+            (Some(replay), Some(id)) => replay.report_id.as_deref() == Some(id),
+            (Some(replay), None) => replay.report_id.is_none(),
+            _ => false,
+        };
+        if !matches {
             return;
         }
         self.leave_replay();
@@ -1461,7 +1486,7 @@ impl TremGo {
                     let mut stop_replay = false;
                     if let Some(replay) = self.replay.as_ref() {
                         let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
-                        if replay_pill(ui, elapsed).clicked() {
+                        if replay_pill(ui, elapsed, replay.file_total_secs).clicked() {
                             stop_replay = true;
                         }
                     }
@@ -1653,7 +1678,10 @@ impl TremGo {
         let mut expand = false;
         // 重播中只顯示重播起點之前（以及正在重播）的報告。
         let replay_start = self.replay.as_ref().map(|replay| replay.clock.start_ms());
-        let replay_id = self.replay.as_ref().map(|replay| replay.report_id.clone());
+        let replay_id = self
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.report_id.clone());
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1721,7 +1749,7 @@ impl TremGo {
         let active = self
             .replay
             .as_ref()
-            .is_some_and(|replay| replay.report_id == id);
+            .is_some_and(|replay| replay.report_id.as_deref() == Some(id.as_str()));
         let level = row.int.or(row.trem).unwrap_or(0).min(9);
         let (link_label, link_url) = report::web_url(&row.id, row.trem);
         let mut toggle = false;
@@ -2989,7 +3017,7 @@ fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 }
 
 /// 重播中的狀態膠囊 —— 黃底黑字，點擊停止重播。
-fn replay_pill(ui: &mut Ui, elapsed_secs: u64) -> Response {
+fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 40.0), Sense::click());
     let fill = if response.hovered() {
         theme::EEW_WARN.linear_multiply(0.9)
@@ -2997,10 +3025,14 @@ fn replay_pill(ui: &mut Ui, elapsed_secs: u64) -> Response {
         theme::EEW_WARN
     };
     ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
+    let text = match file_total_secs {
+        Some(total) => format!("檔案重播 {elapsed_secs} / {total} 秒（點擊停止）"),
+        None => format!("重播中 {elapsed_secs} / 600 秒（點擊停止）"),
+    };
     ui.painter().text(
         pos2(rect.min.x + 16.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("重播中 {elapsed_secs} / 600 秒（點擊停止）"),
+        text,
         theme::body(14.0),
         theme::BLACK,
     );

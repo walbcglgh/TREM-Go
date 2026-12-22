@@ -10,6 +10,8 @@
 //! 這個模組不碰任何 egui 的東西 —— 方便之後換成別的 GUI 或加 headless 模式。
 
 use crate::clock;
+use crate::config::Config;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -49,8 +51,13 @@ pub enum FeedMessage {
     Reports(Vec<ReportListItem>),
     /// 載入失敗（測站或報告）。
     Failed { what: &'static str, reason: String },
-    /// 重播結束；`expired` 為 true 表示跑滿 600 秒自動結束。
-    ReplayEnded { report_id: String, expired: bool },
+    /// 檔案重播開始；`total_secs` 是影格數（每秒一格）。
+    FileReplayStarted { start_ms: u64, total_secs: u64 },
+    /// 重播結束；`report_id` 為 `None` 表示檔案重播，`expired` 表示跑滿 600 秒。
+    ReplayEnded {
+        report_id: Option<String>,
+        expired: bool,
+    },
 }
 
 /// UI 傳給饋送執行緒的命令。
@@ -141,6 +148,24 @@ async fn run<F: Fn() + Send + 'static>(
     wake();
 
     let mut replay: Option<ReplaySession> = None;
+    // 啟動時若 `replay/` 有影格，先跑檔案重播，播完再回到即時串流。
+    if let Some(dir) = Config::replay_dir() {
+        let frames = replay::list_frames(&dir);
+        if !frames.is_empty() {
+            log::info!(
+                "找到 {} 個重播檔（{}），進入檔案重播",
+                frames.len(),
+                dir.display()
+            );
+            match run_file_replay(tx, wake, &mut commands, &frames).await {
+                FileOutcome::Done => {
+                    fetch_reports(&http, tx).await;
+                    wake();
+                }
+                FileOutcome::Switch(request) => replay = Some(ReplaySession::new(request)),
+            }
+        }
+    }
     loop {
         if let Some(session) = replay.take() {
             match run_replay(&http, tx, wake, &mut commands, session).await {
@@ -283,7 +308,7 @@ async fn run_replay<F: Fn() + Send + 'static>(
         let local = clock::now_millis();
         if replay_clock.expired(local) {
             let _ = tx.send(FeedMessage::ReplayEnded {
-                report_id: session.report_id.clone(),
+                report_id: Some(session.report_id.clone()),
                 expired: true,
             });
             wake();
@@ -311,7 +336,7 @@ async fn run_replay<F: Fn() + Send + 'static>(
                 }
                 Some(FeedCommand::StopReplay) => {
                     let _ = tx.send(FeedMessage::ReplayEnded {
-                        report_id: session.report_id.clone(),
+                        report_id: Some(session.report_id.clone()),
                         expired: false,
                     });
                     wake();
@@ -321,6 +346,79 @@ async fn run_replay<F: Fn() + Send + 'static>(
             },
         }
     }
+}
+
+/// 檔案重播跑完的原因。
+enum FileOutcome {
+    /// 播完或使用者停止。
+    Done,
+    /// 使用者改按某場報告的重播。
+    Switch(ReplayRequest),
+}
+
+/// 依序播放 `replay/` 的影格，每秒一格，直到播完、停止或切換報告。
+async fn run_file_replay<F: Fn() + Send + 'static>(
+    tx: &Sender<FeedMessage>,
+    wake: &F,
+    commands: &mut UnboundedReceiver<FeedCommand>,
+    frames: &[(u64, PathBuf)],
+) -> FileOutcome {
+    let Some(&(start_ms, _)) = frames.first() else {
+        return FileOutcome::Done;
+    };
+    let _ = tx.send(FeedMessage::FileReplayStarted {
+        start_ms,
+        total_secs: frames.len() as u64,
+    });
+    wake();
+
+    for (_, path) in frames {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match replay::parse_frame(&text) {
+                Ok(frame) => {
+                    if let Some(rts) = frame.rts {
+                        let _ = tx.send(FeedMessage::Event(Event::Rts(rts)));
+                    }
+                    // 每格都送一次快照（即使是空的），讓過期預警能被清掉。
+                    let _ = tx.send(FeedMessage::Event(Event::Eew(frame.eew)));
+                    for report in frame.intensity {
+                        let _ = tx.send(FeedMessage::Shake(report));
+                    }
+                    wake();
+                }
+                Err(error) => log::warn!("重播檔 {} 解析失敗，略過：{error}", path.display()),
+            },
+            Err(error) => log::warn!("重播檔 {} 讀取失敗，略過：{error}", path.display()),
+        }
+
+        // 每秒一格；等待期間仍可接收停止或切換報告的命令。
+        let sleep = tokio::time::sleep(REPLAY_INTERVAL);
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => {}
+            command = commands.recv() => match command {
+                Some(FeedCommand::StartReplay { start_ms, report_id }) => {
+                    return FileOutcome::Switch(ReplayRequest { start_ms, report_id });
+                }
+                Some(FeedCommand::StopReplay) => {
+                    let _ = tx.send(FeedMessage::ReplayEnded {
+                        report_id: None,
+                        expired: false,
+                    });
+                    wake();
+                    return FileOutcome::Done;
+                }
+                None => return FileOutcome::Done,
+            },
+        }
+    }
+
+    let _ = tx.send(FeedMessage::ReplayEnded {
+        report_id: None,
+        expired: false,
+    });
+    wake();
+    FileOutcome::Done
 }
 
 /// 抓重播時鐘當下的那一秒：RTS、EEW 每次都抓，震度速報依 `plan`。

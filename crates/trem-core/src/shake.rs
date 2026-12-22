@@ -124,6 +124,17 @@ pub fn parse(xml: &str) -> Result<ShakeReport, Error> {
 /// archive 的 `id` 是 epoch 秒，與 live XML 的 `EventID` 是同一個瞬間；
 /// 這裡換算成毫秒，讓兩邊的 [`ShakeReport`] 可以直接比較。
 pub fn parse_archive(json: &str) -> Vec<ShakeReport> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    parse_value(&value)
+}
+
+/// 解析 JSON 值中的震度速報陣列。
+///
+/// 檔案重播的影格存的是 TREM-Lite 內部格式，`id` 已經換算成毫秒；
+/// archive 則是 epoch 秒。以 `1e12` 為界，兩種都收。
+pub fn parse_value(value: &serde_json::Value) -> Vec<ShakeReport> {
     #[derive(serde::Deserialize)]
     struct Item {
         #[serde(default)]
@@ -136,15 +147,21 @@ pub fn parse_archive(json: &str) -> Vec<ShakeReport> {
         area: HashMap<String, Vec<u32>>,
     }
 
-    let Ok(items) = serde_json::from_str::<Vec<Item>>(json) else {
+    let Some(items) = value.as_array() else {
         return Vec::new();
     };
     items
-        .into_iter()
-        .filter_map(|item| {
+        .iter()
+        .filter_map(|value| {
+            let item: Item = serde_json::from_value(value.clone()).ok()?;
             if !item.id.is_finite() || item.id <= 0.0 {
                 return None;
             }
+            let id = if item.id >= 1_000_000_000_000.0 {
+                item.id
+            } else {
+                item.id * 1_000.0
+            };
             let mut area = HashMap::new();
             for (level, codes) in item.area {
                 let Ok(level) = level.parse::<u8>() else {
@@ -156,7 +173,7 @@ pub fn parse_archive(json: &str) -> Vec<ShakeReport> {
             }
             let max = area.keys().copied().max().unwrap_or(0);
             Some(ShakeReport {
-                id: (item.id * 1_000.0) as u64,
+                id: id as u64,
                 serial: item.serial,
                 status: item.status,
                 max,
@@ -326,5 +343,15 @@ mod tests {
         assert!(parse_archive("[]").is_empty());
         assert!(parse_archive("not json").is_empty());
         assert!(parse_archive(r#"[{"id":0,"serial":1}]"#).is_empty());
+    }
+
+    #[test]
+    fn accepts_millisecond_ids_from_replay_frames() {
+        let json = r#"[{"id":1790494393000,"serial":2,"status":"updated",
+            "area":{"3":[100]}}]"#;
+        let reports = parse_archive(json);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].id, 1_790_494_393_000, "已經是毫秒就不重複乘");
+        assert_eq!(reports[0].max, 3);
     }
 }

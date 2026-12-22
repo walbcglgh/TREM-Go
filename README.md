@@ -4,7 +4,7 @@
 資料邏輯與功能對齊 [TREM-Lite](https://github.com/ExpTechTW/TREM-Lite)。
 
 > [!NOTE]
-> 早期開發階段（目前版本 v0.1.3），功能與設定可能變動。
+> 早期開發階段（目前版本 v0.1.4），功能與設定可能變動。
 
 ## 功能
 
@@ -14,6 +14,7 @@
 - **地震學運算**：P/S 走時表、衰減預估、ML 震度預估（TDN-IntensityGMM）、ML 震度機率（TDN-IntensityCLF）
 - **音效與通知**：舊版 Tauri 音效、RTS 測站音效（PGA／震度門檻）、桌面通知、視窗焦點／置頂／閃爍
 - **地震報告**：近期報告（預設三筆，可向下展開）、明細、縣市震度與地圖點位、HTTP 重播（最長 600 秒）、網頁連結、複製摘要
+- **檔案重播**：讀取本機 `replay/` 影格檔（每秒一格，播完自動回到即時）
 - **介面**：左上角房子按鈕回到臺灣全圖、固定顯示震度分級、所在地以小十字標記、內建 SVG 標誌
 - **設定視窗**：一般／警報／音效／狀態／關於五頁；所在地由獨立視窗以搜尋下拉式選擇，狀態頁以綠／紅小圓顯示連線情形
 - **桌面整合**：子母畫面（PiP）、系統匣、開機自啟、單一實例
@@ -65,6 +66,26 @@ Windows 安裝程式不需要管理員權限，預設裝到 `%LOCALAPPDATA%\Prog
 | `update.endpoint` | 更新清單網址（`latest.json`） | GitHub Releases |
 | `update.pubkey` | minisign 公鑰；已內建專案公鑰，空字串會回退到它 | 內建 |
 
+## 重播
+
+### 地震報告重播
+
+在報告明細按「重播」會從發震前 5 秒開始，依重播時鐘取得資料，最長 600 秒；右側黃色膠囊可隨時停止或切換報告。
+
+### 檔案重播
+
+把影格檔放進 `TREM-Go/replay/`，啟動時會自動依檔名時間排序播放，每秒一格，播完回到即時模式。右側膠囊會顯示「檔案重播」與進度，也可點擊停止。
+
+| 平台 | 資料夾 |
+|---|---|
+| Windows | `%APPDATA%\TREM-Go\replay\` |
+| macOS | `~/Library/Application Support/TREM-Go/replay/` |
+| Linux | `$XDG_CONFIG_HOME/TREM-Go/replay/`（通常是 `~/.config/TREM-Go/replay/`） |
+
+- 檔名：`<Unix 毫秒>.json`（例如 `1797756260000.json`）
+- 內容：`{ "rts": ..., "eew": [...], "intensity": [...] }`，與 TREM-Lite 的影格格式相同
+- `rts` 同時接受 TREM-Lite 內部格式（`station` / `time` / `eq`）與原始測站影格格式（`stations` / `ts` / `eq`）；`null` 代表該秒沒有測站資料
+
 ## 架構
 
 | crate | 用途 |
@@ -114,7 +135,6 @@ Windows 另以 Inno Setup（[`packaging/windows/trem-go.iss`](packaging/windows/
 ## 目前限制
 
 - LPGM（長週期地震動）圖層無法加入：資料服務已下線相關端點，現行介面沒有替代來源
-- 僅提供 HTTP 重播；TREM-Lite 的資料夾重播（讀取本機影格檔）未實作
 - 自動更新僅支援 Linux x86_64、Windows x86_64 與 macOS arm64
 - macOS 沒有 `.dmg` 安裝程式，執行檔未簽章（沒有 Apple 開發者憑證），首次開啟需手動允許
 

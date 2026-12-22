@@ -131,6 +131,11 @@ impl Config {
         dirs::config_dir().map(|dir| dir.join("TREM-Go").join("config.toml"))
     }
 
+    /// 檔案重播的影格資料夾（與設定檔同一個 `TREM-Go` 目錄下的 `replay`）。
+    pub fn replay_dir() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("TREM-Go").join("replay"))
+    }
+
     /// 讀取設定檔；不存在就建立預設檔。
     pub fn load() -> Self {
         let Some(path) = Self::path() else {
