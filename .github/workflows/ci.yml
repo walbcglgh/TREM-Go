@@ -16,7 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS 26（macos-latest）的 runner 常排隊超過 15 分鐘被取消，
+        # 固定用 macOS 15 arm64 的 pool。
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
 
