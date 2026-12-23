@@ -2756,8 +2756,11 @@ impl TremGo {
             pos2(header.max.x - 20.0 - 15.0, header.center().y),
             Vec2::splat(30.0),
         );
-        let close_resp =
-            main_ui.interact(close_rect, egui::Id::new("settings-close"), Sense::click());
+        let close_resp = main_ui.interact(
+            close_rect,
+            egui::Id::unique("settings-close"),
+            Sense::click(),
+        );
         if close_resp.hovered() {
             main_ui.painter().rect_filled(
                 close_rect,
@@ -2830,7 +2833,7 @@ impl TremGo {
             let now = clock::now_millis();
             if now.saturating_sub(at) < 3500 {
                 let vctx = ui.ctx().clone();
-                egui::Area::new(egui::Id::new("settings-toast"))
+                egui::Area::new(egui::Id::unique("settings-toast"))
                     .order(egui::Order::Foreground)
                     .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
                     .show(&vctx, |ui| {
@@ -3685,7 +3688,7 @@ impl TremGo {
         };
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         let clicked = ctx.input(|i| i.pointer.any_click());
-        let scrolled = ctx.input(|i| i.raw_scroll_delta != Vec2::ZERO);
+        let scrolled = ctx.input(|i| i.smooth_scroll_delta != Vec2::ZERO);
         if clicked || scrolled {
             let inside_popup = pointer.is_some_and(|pos| {
                 self.settings
@@ -3730,14 +3733,14 @@ impl TremGo {
 
         let mut picked: Option<String> = None;
         let area = if open_above {
-            egui::Area::new(egui::Id::new("station-picker"))
+            egui::Area::new(egui::Id::unique("station-picker"))
                 .order(egui::Order::Foreground)
                 .anchor(
                     Align2::LEFT_BOTTOM,
                     Vec2::new(x - screen.min.x, (field.min.y - 6.0) - screen.max.y),
                 )
         } else {
-            egui::Area::new(egui::Id::new("station-picker"))
+            egui::Area::new(egui::Id::unique("station-picker"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos2(x, field.max.y + 6.0))
         };

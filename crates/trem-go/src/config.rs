@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn empty_station_and_area_are_filled() {
-        let parsed: Config = toml::from_str("[location]\nstation = ''\narea = ''\n")
+        let parsed = toml::from_str::<Config>("[location]\nstation = ''\narea = ''\n")
             .expect("應該能解析")
             .normalize();
         assert_eq!(parsed.location.station, DEFAULT_STATION_ID);

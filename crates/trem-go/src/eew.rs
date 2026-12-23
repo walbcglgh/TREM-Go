@@ -466,7 +466,7 @@ mod tests {
         assert!(board.active().is_empty());
 
         let signals = board.apply(&[eew("a", 2, 1)], ORIGIN + 100_000, &[]);
-        assert!(signals.contains(&update(Status::Alert)));
+        assert!(signals.contains(&update("a", Status::Alert, true)));
         assert_eq!(board.active().len(), 1);
         assert_eq!(board.active()[0].serial, 2);
     }
