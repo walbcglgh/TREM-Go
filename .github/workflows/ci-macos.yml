@@ -1,0 +1,35 @@
+name: CI (macOS)
+
+# macOS runner 的 pool 常常排隊超過 15 分鐘被取消，掛在 push CI 會讓每次提交
+# 都變紅字，所以獨立成手動／每週排程執行。有排到機器時會跑完整檢查。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 20 * * 0"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-macos:
+    name: check (macos-15-intel)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

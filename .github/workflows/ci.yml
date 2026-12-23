@@ -16,9 +16,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # arm64 的 macOS runner（macos-15、macos-26、macos-latest）常常排隊
-        # 超過 15 分鐘被取消，Intel 的 pool 可以馬上排到，CI 用 Intel 就好。
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # GitHub 的 macOS runner（Intel 與 arm64 都一樣）常常排隊超過 15 分鐘
+        # 就被取消，掛在 push CI 會讓每次提交都變紅字。macOS 的編譯檢查改由
+        # ci-macos.yml 手動或排程執行。
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
