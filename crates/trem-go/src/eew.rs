@@ -188,6 +188,7 @@ pub enum Signal {
 struct Seen {
     serial: u32,
     at: u64,
+    status: Status,
 }
 
 /// 所有生效中的預警。
@@ -248,6 +249,7 @@ impl EewBoard {
                         Seen {
                             serial: eew.serial,
                             at: now,
+                            status,
                         },
                     );
                     self.active
@@ -258,16 +260,18 @@ impl EewBoard {
                     });
                 }
                 Some(serial) if serial < eew.serial => {
-                    let escalated = self
+                    let previous = self
                         .active
                         .iter()
                         .find(|active| active.id == eew.id)
-                        .is_some_and(|active| {
-                            active.status != Status::Alert && status == Status::Alert
-                        });
+                        .map(|active| active.status)
+                        .or_else(|| self.seen.get(&eew.id).map(|seen| seen.status));
+                    let escalated = previous
+                        .is_some_and(|prev| prev != Status::Alert && status == Status::Alert);
                     if let Some(seen) = self.seen.get_mut(&eew.id) {
                         seen.serial = eew.serial;
                         seen.at = now;
+                        seen.status = status;
                     }
                     match self.active.iter_mut().find(|active| active.id == eew.id) {
                         Some(active) => active.update(eew, status, now, towns, ml),
