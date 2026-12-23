@@ -34,14 +34,8 @@ jobs:
             target: windows-x86_64
             asset: TREM-Go-windows-x86_64.zip
             out: target/release
-          # arm64 的 macOS runner（macos-15、macos-26、macos-latest）常常排隊
-          # 超過 15 分鐘被取消；Intel 的 pool 可以馬上排到，所以在 Intel runner
-          # 上交叉編譯 aarch64-apple-darwin（Xcode 的連結器本身就支援 arm64）。
-          - os: macos-15-intel
-            target: darwin-aarch64
-            rust_target: aarch64-apple-darwin
-            asset: TREM-Go-darwin-aarch64.tar.gz
-            out: target/aarch64-apple-darwin/release
+          # macOS 的 runner 常排隊超過 15 分鐘被取消，掛在這裡會讓整個發佈卡住；
+          # darwin-aarch64 改由 release-macos.yml 手動補上（見該檔說明）。
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,15 +67,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Add Rust target
-        if: matrix.rust_target != ''
-        run: rustup target add ${{ matrix.rust_target }}
-
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release -p trem-go ${{ matrix.rust_target != '' && format('--target {0}', matrix.rust_target) || '' }}
+        run: cargo build --release -p trem-go
 
       - name: Package (Windows)
         if: runner.os == 'Windows'

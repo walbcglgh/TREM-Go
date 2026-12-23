@@ -1,0 +1,98 @@
+name: Release (macOS)
+
+# macOS runner 的 pool 常常排隊超過 15 分鐘被取消，掛在 Release 的矩陣裡會讓
+# Linux／Windows 的發佈一起卡住。這個工作流程在 Linux／Windows 發佈完成後，
+# 手動把 darwin-aarch64 補到既有的 Release，並更新 latest.json。
+# 作法是 Intel runner 交叉編譯 aarch64-apple-darwin（Xcode 連結器支援 arm64）。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要補上 macOS 資產的標籤（例如 v0.1.8，Release 須已存在）"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+jobs:
+  macos:
+    name: build (darwin-aarch64)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag }}
+
+      - name: Check version matches tag
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "標籤 $TAG 與 Cargo.toml 的版本 v$version 不一致"
+            exit 1
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Rust target
+        run: rustup target add aarch64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p trem-go --target aarch64-apple-darwin
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/TREM-Go-darwin-aarch64.tar.gz" -C target/aarch64-apple-darwin/release trem-go
+
+      - name: Sign
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: npx --yes @tauri-apps/cli@2 signer sign "dist/TREM-Go-darwin-aarch64.tar.gz"
+
+      - name: Upload asset to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/TREM-Go-darwin-aarch64.tar.gz --clobber
+          if [ -f dist/TREM-Go-darwin-aarch64.tar.gz.sig ]; then
+            gh release upload "$TAG" dist/TREM-Go-darwin-aarch64.tar.gz.sig --clobber
+          fi
+
+      - name: Update latest.json
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          mkdir -p dl
+          gh release download "$TAG" -p latest.json -D dl --clobber
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+
+          tag = os.environ["TAG"]
+          path = pathlib.Path("dl/latest.json")
+          manifest = json.loads(path.read_text())
+          sig = pathlib.Path("dist/TREM-Go-darwin-aarch64.tar.gz.sig")
+          if not sig.exists():
+              print("缺少簽章，略過更新 latest.json", file=sys.stderr)
+              sys.exit(1)
+          manifest["platforms"]["darwin-aarch64"] = {
+              "signature": sig.read_text().strip(),
+              "url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/TREM-Go-darwin-aarch64.tar.gz",
+          }
+          path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+          print("已更新 latest.json：", ", ".join(manifest["platforms"]))
+          PY
+          gh release upload "$TAG" dl/latest.json --clobber
