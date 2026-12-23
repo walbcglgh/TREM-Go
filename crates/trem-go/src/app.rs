@@ -670,7 +670,7 @@ impl TremGo {
             }
         }
         if let Some((target_center, target_zoom)) = self.focus_target {
-            let dt = ctx.input(|input| input.stable_dt).min(0.1).max(0.001);
+            let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.1);
             let factor = 1.0 - (-dt * 5.0_f32).exp();
             self.view.center += (target_center - self.view.center) * factor;
             self.view.zoom *= (target_zoom / self.view.zoom).powf(factor);

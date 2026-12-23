@@ -16,20 +16,15 @@ fn default_true() -> bool {
 }
 
 /// 沒有地震事件佔據地圖時，地圖上顯示的內容（TREM-Lite `idle-map`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum IdleMap {
     /// 最新地震報告的震央與鄉鎮震度。
+    #[default]
     #[serde(rename = "report")]
     Report,
     /// 即時測站圓點。
     #[serde(rename = "rts")]
     Rts,
-}
-
-impl Default for IdleMap {
-    fn default() -> Self {
-        Self::Report
-    }
 }
 
 /// 整體設定。
