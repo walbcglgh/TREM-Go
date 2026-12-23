@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use trem_core::client::{Event, Mode};
 use trem_core::endpoint::{HostPool, CORE_HOSTS, CORE_STATIC_HOSTS};
 use trem_core::live::{LiveEvent, LiveStream};
-use trem_core::model::{Eew, ReportListItem, StationRecord};
+use trem_core::model::{Eew, Report, ReportListItem, StationRecord};
 use trem_core::replay::{self, PollPlan, ReplayClock};
 use trem_core::report;
 use trem_core::shake::{self, ShakeReport};
@@ -58,6 +58,8 @@ pub enum FeedMessage {
     Stations(Vec<StationRecord>),
     /// 報告清單載入完成。
     Reports(Vec<ReportListItem>),
+    /// 單筆報告明細載入完成（含各鄉鎮震度）。
+    ReportDetail(Box<Report>),
     /// 載入失敗（測站或報告）。
     Failed { what: &'static str, reason: String },
     /// 檔案重播開始；`total_secs` 是影格數（每秒一格）。
@@ -81,6 +83,9 @@ enum FeedCommand {
 pub struct Feed {
     rx: Receiver<FeedMessage>,
     commands: UnboundedSender<FeedCommand>,
+    tx: Sender<FeedMessage>,
+    handle: tokio::runtime::Handle,
+    wake: Wake,
 }
 
 impl Feed {
@@ -92,27 +97,25 @@ impl Feed {
         let (tx, rx) = mpsc::channel();
         let (commands, command_rx) = unbounded_channel();
         let wake: Wake = Arc::new(wake);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("無法建立饋送 runtime");
+        let handle = runtime.handle().clone();
+        let thread_tx = tx.clone();
+        let thread_wake = Arc::clone(&wake);
         std::thread::Builder::new()
             .name("trem-feed".to_string())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = tx.send(FeedMessage::Failed {
-                            what: "runtime",
-                            reason: error.to_string(),
-                        });
-                        return;
-                    }
-                };
-                runtime.block_on(run(&tx, &wake, command_rx));
-            })
+            .spawn(move || runtime.block_on(run(&thread_tx, &thread_wake, command_rx)))
             .expect("無法啟動背景執行緒");
-        Self { rx, commands }
+        Self {
+            rx,
+            commands,
+            tx,
+            handle,
+            wake,
+        }
     }
 
     /// 把目前為止收到的訊息全部取出（不阻塞）。
@@ -131,6 +134,24 @@ impl Feed {
     /// 停止重播，回到即時串流。
     pub fn stop_replay(&self) {
         let _ = self.commands.send(FeedCommand::StopReplay);
+    }
+
+    /// 在背景抓一筆報告明細，完成後回傳 [`FeedMessage::ReportDetail`]。
+    pub fn fetch_report(&self, id: String) {
+        let tx = self.tx.clone();
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let Ok(http) = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() else {
+                return;
+            };
+            match fetch_one_report(&http, &id).await {
+                Ok(report) => {
+                    let _ = tx.send(FeedMessage::ReportDetail(Box::new(report)));
+                    wake();
+                }
+                Err(reason) => log::warn!("報告 {id} 明細載入失敗：{reason}"),
+            }
+        });
     }
 }
 
@@ -569,14 +590,20 @@ async fn fetch_stations(http: &reqwest::Client, tx: &Sender<FeedMessage>) {
     }
 }
 
-/// 抓報告清單。
+/// 抓報告清單，順便抓最新一筆的明細讓閒置地圖能立刻畫出震央與鄉鎮震度。
 async fn fetch_reports(http: &reqwest::Client, tx: &Sender<FeedMessage>) {
     let mut pool = HostPool::new(&CORE_HOSTS);
     for _ in 0..CORE_HOSTS.len() {
         let host = pool.current();
         match report::fetch_list(http, host, REPORT_COUNT).await {
             Ok(list) => {
+                let latest = list.first().map(|item| item.id.clone());
                 let _ = tx.send(FeedMessage::Reports(list));
+                if let Some(id) = latest {
+                    if let Ok(detail) = fetch_one_report(http, &id).await {
+                        let _ = tx.send(FeedMessage::ReportDetail(Box::new(detail)));
+                    }
+                }
                 return;
             }
             Err(error) => {
@@ -588,4 +615,20 @@ async fn fetch_reports(http: &reqwest::Client, tx: &Sender<FeedMessage>) {
             }
         }
     }
+}
+
+/// 抓單筆報告明細（依序嘗試 Core 節點）。
+async fn fetch_one_report(http: &reqwest::Client, id: &str) -> Result<Report, String> {
+    let mut pool = HostPool::new(&CORE_HOSTS);
+    let mut last = "沒有可用的節點".to_string();
+    for _ in 0..CORE_HOSTS.len() {
+        match report::fetch_one(http, pool.current(), id).await {
+            Ok(report) => return Ok(report),
+            Err(error) => {
+                last = error.to_string();
+                pool.advance();
+            }
+        }
+    }
+    Err(last)
 }

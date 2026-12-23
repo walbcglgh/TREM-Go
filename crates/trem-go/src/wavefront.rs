@@ -217,7 +217,7 @@ pub fn paint_cross_at(
 /// 大圓上的一點：從 `(lat, lon)` 出發、走 `radius_km`、方位角 `bearing`（弧度）。
 ///
 /// 回傳 `(緯度, 經度)`（度）。與 TREM-Lite `createCircleFeature` 的球面公式相同。
-fn destination(lat: f64, lon: f64, radius_km: f64, bearing: f64) -> (f64, f64) {
+pub(crate) fn destination(lat: f64, lon: f64, radius_km: f64, bearing: f64) -> (f64, f64) {
     let delta = radius_km / EARTH_RADIUS_KM;
     let phi1 = lat.to_radians();
     let lambda1 = lon.to_radians();

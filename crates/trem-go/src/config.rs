@@ -1,10 +1,36 @@
-//! TOML 設定檔 —— 欄位對齊 TREM-Tauri 舊版的 `default_config.json`。
+//! TOML 設定檔 —— 設定項目與預設值對齊 TREM-Lite 的設定視窗。
 //!
 //! 路徑是各平台的設定目錄下的 `TREM-Go/config.toml`；第一次啟動時會建立
 //! 一份預設檔。讀不到的話就用預設值繼續執行，不讓設定檔擋住地震資訊。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// TREM-Lite `default.yml` 的預設測站（臺南市仁德區）。
+pub const DEFAULT_STATION_ID: &str = "1C10848";
+/// 預設測站的鄉鎮代碼（`region.json` 的臺南市仁德區）。
+pub const DEFAULT_STATION_AREA: &str = "717";
+
+fn default_true() -> bool {
+    true
+}
+
+/// 沒有地震事件佔據地圖時，地圖上顯示的內容（TREM-Lite `idle-map`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdleMap {
+    /// 最新地震報告的震央與鄉鎮震度。
+    #[serde(rename = "report")]
+    Report,
+    /// 即時測站圓點。
+    #[serde(rename = "rts")]
+    Rts,
+}
+
+impl Default for IdleMap {
+    fn default() -> Self {
+        Self::Report
+    }
+}
 
 /// 整體設定。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -16,36 +42,86 @@ pub struct Config {
     pub update: UpdateConfig,
 }
 
-/// 音效設定。
+/// 音效設定 —— 對應 TREM-Lite 音效頁的十個獨立開關。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
-    /// 是否播放音效。
+    /// 音效總開關（舊設定檔沿用；設定視窗以個別音效開關為主）。
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// 音效主題（目前只有 `trem_default`）。
     pub theme: String,
+    /// 地震預警：收到地震預警時。
+    #[serde(default = "default_true")]
+    pub sound_eew: bool,
+    /// 緊急地震速報：預警升級為警報時。
+    #[serde(default = "default_true")]
+    pub sound_eew2: bool,
+    /// 預警更新：預警內容更新時。
+    #[serde(default = "default_true")]
+    pub sound_update: bool,
+    /// 檢知・弱：測站偵測到搖晃。
+    #[serde(default = "default_true")]
+    pub sound_shindo0: bool,
+    /// 檢知・中：測站震度 2 以上。
+    #[serde(default = "default_true")]
+    pub sound_shindo1: bool,
+    /// 檢知・強：測站震度 4 以上。
+    #[serde(default = "default_true")]
+    pub sound_shindo2: bool,
+    /// 加速度・中：測站加速度超過 8 gal。
+    #[serde(default = "default_true")]
+    pub sound_pga1: bool,
+    /// 加速度・強：測站加速度超過 200 gal。
+    #[serde(default = "default_true")]
+    pub sound_pga2: bool,
+    /// 震度速報：收到震度速報時。
+    #[serde(default = "default_true")]
+    pub sound_palert: bool,
+    /// 地震報告：收到地震報告時。
+    #[serde(default = "default_true")]
+    pub sound_report: bool,
 }
 
-/// 視窗行為設定。
+/// 視窗與地圖行為設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorConfig {
-    /// 第一報時把視窗叫到前面。
+    /// 跳出主視窗：地震預警（對應 `show-window-eew`）。
+    #[serde(default = "default_true")]
     pub focus_window_when_eew: bool,
-    /// 第一報時把地圖移到受影響範圍（舊版 `focusEew`）。
+    /// 跳出主視窗：地震檢知（對應 `show-window-detect`）。
+    #[serde(default = "default_true")]
+    pub focus_window_when_detect: bool,
+    /// 跳出主視窗：震度速報（對應 `show-window-rts-intensity`）。
+    #[serde(default = "default_true")]
+    pub focus_window_when_shake: bool,
+    /// 跳出主視窗：地震報告（對應 `show-window-report`）。
+    #[serde(default = "default_true")]
+    pub focus_window_when_report: bool,
+    /// 自動縮放到事件（對應 `!graphics-block-auto-zoom`）。
+    #[serde(default = "default_true")]
     pub focus_map_when_eew: bool,
+    /// 無地震時顯示（對應 `idle-map`）。
+    pub idle_map: IdleMap,
     /// 新預警與更新時 requesting attention（工作列閃爍）。
+    #[serde(default = "default_true")]
     pub flash_window_when_eew: bool,
     /// 預警時把視窗置頂。
     pub always_on_top_when_eew: bool,
     /// 平常就把視窗置頂。
     pub always_on_top: bool,
-    /// 主視窗隱藏或最小化時，用子母畫面顯示預警（舊版 `show-pip`）。
+    /// 主視窗隱藏或最小化時，用子母畫面顯示預警（對應 `show-pip`）。
+    #[serde(default = "default_true")]
     pub show_pip: bool,
     /// 按關閉時縮到系統匣而不是結束。
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
-    /// 開機時自動啟動。
+    /// 開機時自動啟動（對應 `other-auto-start`）。
+    #[serde(default = "default_true")]
     pub start_with_system: bool,
+    /// 開機啟動時顯示主視窗（對應 `autostart-show-window`）。
+    pub autostart_show_window: bool,
 }
 
 /// 更新用的 minisign 公鑰（base64）。
@@ -69,13 +145,13 @@ pub struct UpdateConfig {
     pub pubkey: String,
 }
 
-/// 所在地設定。
+/// 我的測站設定（對應 TREM-Lite `realtime-station-id`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocationConfig {
-    /// 鄉鎮代碼（`region.json` 的 code）；空字串表示不顯示所在地預估卡。
+    /// 我的測站所在鄉鎮代碼 —— 由選定的測站自動同步，用來算當地預估震度與機率。
     pub area: String,
-    /// 所在地測站 ID（保留欄位，目前沒用到）。
+    /// 我的測站裝置 ID —— 主畫面的「即時地動資料」固定顯示這個測站。
     pub station: String,
 }
 
@@ -84,6 +160,16 @@ impl Default for AudioConfig {
         Self {
             enabled: true,
             theme: "trem_default".to_string(),
+            sound_eew: true,
+            sound_eew2: true,
+            sound_update: true,
+            sound_shindo0: true,
+            sound_shindo1: true,
+            sound_shindo2: true,
+            sound_pga1: true,
+            sound_pga2: true,
+            sound_palert: true,
+            sound_report: true,
         }
     }
 }
@@ -92,13 +178,18 @@ impl Default for BehaviorConfig {
     fn default() -> Self {
         Self {
             focus_window_when_eew: true,
+            focus_window_when_detect: true,
+            focus_window_when_shake: true,
+            focus_window_when_report: true,
             focus_map_when_eew: true,
+            idle_map: IdleMap::default(),
             flash_window_when_eew: true,
             always_on_top_when_eew: false,
             always_on_top: false,
             show_pip: true,
             close_to_tray: true,
-            start_with_system: false,
+            start_with_system: true,
+            autostart_show_window: false,
         }
     }
 }
@@ -116,11 +207,9 @@ impl Default for UpdateConfig {
 
 impl Default for LocationConfig {
     fn default() -> Self {
-        // 舊版預設是空字串；我們沒有設定介面，先用臺北市中正區讓
-        // 「所在地預估」卡可以直接使用（P4 的設定檔可改）。
         Self {
-            area: "100".to_string(),
-            station: String::new(),
+            area: DEFAULT_STATION_AREA.to_string(),
+            station: DEFAULT_STATION_ID.to_string(),
         }
     }
 }
@@ -143,7 +232,7 @@ impl Config {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(config) => config.fill_pubkey(),
+                Ok(config) => config.normalize(),
                 Err(error) => {
                     log::warn!("設定檔解析失敗，改用預設值：{error}");
                     Self::default()
@@ -176,16 +265,21 @@ impl Config {
         std::fs::write(path, text)
     }
 
-    /// 舊設定檔可能把 `update.pubkey` 寫成空字串（以前的預設值）；
-    /// 公鑰是公開的，空的時候回退到內建公鑰。
-    fn fill_pubkey(mut self) -> Self {
+    /// 修正舊設定檔：空的公鑰回退到內建公鑰；空的測站或鄉鎮代碼補上預設測站。
+    fn normalize(mut self) -> Self {
         if self.update.pubkey.trim().is_empty() {
             self.update.pubkey = UPDATE_PUBKEY.to_string();
+        }
+        if self.location.station.trim().is_empty() {
+            self.location.station = DEFAULT_STATION_ID.to_string();
+        }
+        if self.location.area.trim().is_empty() {
+            self.location.area = DEFAULT_STATION_AREA.to_string();
         }
         self
     }
 
-    /// 所在地的鄉鎮代碼。
+    /// 我的測站所在的鄉鎮代碼。
     pub fn location_code(&self) -> Option<u32> {
         self.location
             .area
@@ -200,28 +294,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_follow_the_old_tauri_config() {
+    fn defaults_follow_trem_lite_config() {
         let config = Config::default();
         assert!(config.audio.enabled);
         assert_eq!(config.audio.theme, "trem_default");
+        assert!(config.audio.sound_eew);
+        assert!(config.audio.sound_eew2);
+        assert!(config.audio.sound_palert);
+        assert!(config.audio.sound_report);
         assert!(config.behavior.focus_window_when_eew);
+        assert!(config.behavior.focus_window_when_detect);
+        assert!(config.behavior.focus_window_when_shake);
+        assert!(config.behavior.focus_window_when_report);
         assert!(config.behavior.focus_map_when_eew);
-        assert!(config.behavior.flash_window_when_eew);
+        assert_eq!(config.behavior.idle_map, IdleMap::Report);
         assert!(!config.behavior.always_on_top_when_eew);
         assert!(!config.behavior.always_on_top);
         assert!(config.behavior.show_pip);
         assert!(config.behavior.close_to_tray);
-        assert!(!config.behavior.start_with_system);
+        assert!(config.behavior.start_with_system);
+        assert!(!config.behavior.autostart_show_window);
         assert!(config.update.auto_restart);
         assert!(config.update.endpoint.ends_with("/latest.json"));
         assert_eq!(config.update.pubkey, UPDATE_PUBKEY);
-        assert_eq!(config.location_code(), Some(100));
+        assert_eq!(config.location.station, DEFAULT_STATION_ID);
+        assert_eq!(config.location_code(), Some(717));
     }
 
     #[test]
     fn empty_pubkey_falls_back_to_builtin() {
         let parsed: Config = toml::from_str("[update]\npubkey = ''\n").expect("應該能解析");
-        assert_eq!(parsed.fill_pubkey().update.pubkey, UPDATE_PUBKEY);
+        assert_eq!(parsed.normalize().update.pubkey, UPDATE_PUBKEY);
     }
 
     #[test]
@@ -233,18 +336,25 @@ mod tests {
 
     #[test]
     fn missing_fields_use_defaults() {
-        let parsed: Config = toml::from_str("[location]\narea = '970'\n").expect("應該能解析");
-        assert_eq!(parsed.location_code(), Some(970));
-        assert!(parsed.audio.enabled, "缺少的欄位要用預設值");
-        assert_eq!(parsed.audio.theme, "trem_default");
+        let parsed: Config =
+            toml::from_str("[behavior]\nfocus_window_when_eew = true\n[audio]\ntheme = 'x'\n")
+                .expect("應該能解析");
+        assert!(parsed.audio.enabled, "缺少的總開關要用預設 true");
+        assert!(parsed.audio.sound_shindo2, "新增的音效開關預設要是 true");
+        assert!(
+            parsed.behavior.focus_window_when_report,
+            "新增跳出視窗預設 true"
+        );
+        assert_eq!(parsed.location.station, DEFAULT_STATION_ID);
+        assert_eq!(parsed.location_code(), Some(717));
     }
 
     #[test]
-    fn empty_or_invalid_location_is_none() {
-        let mut config = Config::default();
-        config.location.area = String::new();
-        assert_eq!(config.location_code(), None);
-        config.location.area = "abc".to_string();
-        assert_eq!(config.location_code(), None);
+    fn empty_station_and_area_are_filled() {
+        let parsed: Config = toml::from_str("[location]\nstation = ''\narea = ''\n")
+            .expect("應該能解析")
+            .normalize();
+        assert_eq!(parsed.location.station, DEFAULT_STATION_ID);
+        assert_eq!(parsed.location_code(), Some(717));
     }
 }

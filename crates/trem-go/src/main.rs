@@ -55,6 +55,13 @@ fn main() -> eframe::Result<()> {
     }
     apply_autostart(config.behavior.start_with_system);
 
+    // 從登入啟動項目（帶 `--start`）且沒開「開機啟動時顯示主視窗」時，
+    // 先在背景縮到系統匣；更新重啟（`--restarted`）不算登入啟動。
+    let args: Vec<String> = std::env::args().collect();
+    let initial_hidden = args.iter().any(|arg| arg == "--start")
+        && !args.iter().any(|arg| arg == update::RESTART_ARG)
+        && !config.behavior.autostart_show_window;
+
     // 與 SVG 標誌同款的視窗／工作列圖示。
     let icon = eframe::icon_data::from_png_bytes(LOGO_PNG).expect("內建圖示解碼失敗");
     let options = eframe::NativeOptions {
@@ -89,7 +96,7 @@ fn main() -> eframe::Result<()> {
                     .text_styles
                     .insert(egui::TextStyle::Small, theme::body(12.0));
             });
-            let app = app::TremGo::new(&cc.egui_ctx, config)?;
+            let app = app::TremGo::new(&cc.egui_ctx, config, initial_hidden)?;
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
@@ -134,6 +141,7 @@ fn apply_autostart(enabled: bool) {
         .set_linux_launch_mode(LinuxLaunchMode::XdgAutostart)
         .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
+        .set_args(&["--start"])
         .build();
     let auto = match auto {
         Ok(auto) => auto,

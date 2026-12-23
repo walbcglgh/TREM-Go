@@ -16,6 +16,8 @@ const UPDATE_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/update.wa
 const CANCEL_WAV: &[u8] = include_bytes!("../assets/audio/cancel.wav");
 const REPORT_WAV: &[u8] = include_bytes!("../assets/audio/trem_default/report.wav");
 // RTS 測站音效 —— 對齊 TREM-Lite `packages/core/static/audio/*.mp3`。
+const ALERT_MP3: &[u8] = include_bytes!("../assets/audio/rts/ALERT.mp3");
+const INTENSITY_MP3: &[u8] = include_bytes!("../assets/audio/rts/INTENSITY.mp3");
 const PGA1_MP3: &[u8] = include_bytes!("../assets/audio/rts/PGA1.mp3");
 const PGA2_MP3: &[u8] = include_bytes!("../assets/audio/rts/PGA2.mp3");
 const SHINDO0_MP3: &[u8] = include_bytes!("../assets/audio/rts/SHINDO0.mp3");
@@ -27,12 +29,16 @@ const SHINDO2_MP3: &[u8] = include_bytes!("../assets/audio/rts/SHINDO2.mp3");
 pub enum Clip {
     /// CWA 地震速報（新預警）。
     Cwa,
+    /// 緊急地震速報（預警升級為警報）。
+    Alert,
     /// 更新報。
     Update,
     /// 取消報。
     Cancel,
     /// 地震報告。
     Report,
+    /// 震度速報。
+    Intensity,
     /// RTS：PGA 超過 8 gal。
     Pga1,
     /// RTS：PGA 超過 200 gal。
@@ -49,14 +55,33 @@ impl Clip {
     fn bytes(self) -> &'static [u8] {
         match self {
             Self::Cwa => CWA_WAV,
+            Self::Alert => ALERT_MP3,
             Self::Update => UPDATE_WAV,
             Self::Cancel => CANCEL_WAV,
             Self::Report => REPORT_WAV,
+            Self::Intensity => INTENSITY_MP3,
             Self::Pga1 => PGA1_MP3,
             Self::Pga2 => PGA2_MP3,
             Self::Shindo0 => SHINDO0_MP3,
             Self::Shindo1 => SHINDO1_MP3,
             Self::Shindo2 => SHINDO2_MP3,
+        }
+    }
+
+    /// 對照「設定 → 音效」的個別音效開關（主開關 `audio.enabled` 另外判斷）。
+    pub fn allowed(self, audio: &crate::config::AudioConfig) -> bool {
+        match self {
+            Self::Cwa => audio.sound_eew,
+            Self::Alert => audio.sound_eew2,
+            Self::Update => audio.sound_update,
+            Self::Cancel => audio.sound_update,
+            Self::Report => audio.sound_report,
+            Self::Intensity => audio.sound_palert,
+            Self::Pga1 => audio.sound_pga1,
+            Self::Pga2 => audio.sound_pga2,
+            Self::Shindo0 => audio.sound_shindo0,
+            Self::Shindo1 => audio.sound_shindo1,
+            Self::Shindo2 => audio.sound_shindo2,
         }
     }
 
@@ -113,9 +138,11 @@ mod tests {
     fn every_clip_decodes() {
         for clip in [
             Clip::Cwa,
+            Clip::Alert,
             Clip::Update,
             Clip::Cancel,
             Clip::Report,
+            Clip::Intensity,
             Clip::Pga1,
             Clip::Pga2,
             Clip::Shindo0,
@@ -133,8 +160,10 @@ mod tests {
     fn update_plays_quieter() {
         assert_eq!(Clip::Update.volume(), 0.6);
         assert_eq!(Clip::Cwa.volume(), 1.0);
+        assert_eq!(Clip::Alert.volume(), 1.0);
         assert_eq!(Clip::Cancel.volume(), 1.0);
         assert_eq!(Clip::Report.volume(), 1.0);
+        assert_eq!(Clip::Intensity.volume(), 1.0);
         assert_eq!(Clip::Pga1.volume(), 1.0);
         assert_eq!(Clip::Pga2.volume(), 1.0);
         assert_eq!(Clip::Shindo0.volume(), 1.0);

@@ -173,8 +173,12 @@ fn parse_area(area: &HashMap<String, Vec<u32>>) -> HashMap<u32, u8> {
 pub enum Signal {
     /// 第一次看到這場預警。
     Release { id: String, status: Status },
-    /// 同一場的新報數（含轉為警報或取消）。
-    Update { status: Status },
+    /// 同一場的新報數（含轉為警報或取消）；`escalated` 表示這次從注意報升成警報。
+    Update {
+        id: String,
+        status: Status,
+        escalated: bool,
+    },
     /// 這場預警結束了（過期、取消後超時）。
     End,
 }
@@ -254,6 +258,13 @@ impl EewBoard {
                     });
                 }
                 Some(serial) if serial < eew.serial => {
+                    let escalated = self
+                        .active
+                        .iter()
+                        .find(|active| active.id == eew.id)
+                        .is_some_and(|active| {
+                            active.status != Status::Alert && status == Status::Alert
+                        });
                     if let Some(seen) = self.seen.get_mut(&eew.id) {
                         seen.serial = eew.serial;
                         seen.at = now;
@@ -264,7 +275,11 @@ impl EewBoard {
                             .active
                             .push(ActiveEew::new(eew, status, now, towns, ml)),
                     }
-                    signals.push(Signal::Update { status });
+                    signals.push(Signal::Update {
+                        id: eew.id.clone(),
+                        status,
+                        escalated,
+                    });
                 }
                 Some(_) => {}
             }
@@ -336,8 +351,12 @@ mod tests {
         }
     }
 
-    fn update(status: Status) -> Signal {
-        Signal::Update { status }
+    fn update(id: &str, status: Status, escalated: bool) -> Signal {
+        Signal::Update {
+            id: id.to_string(),
+            status,
+            escalated,
+        }
     }
 
     #[test]
@@ -366,7 +385,7 @@ mod tests {
 
         // serial 2 → Update。
         let signals = board.apply(&[eew("a", 2, 0)], now + 2_000, &[]);
-        assert_eq!(signals, vec![update(Status::Warn)]);
+        assert_eq!(signals, vec![update("a", Status::Warn, false)]);
         assert_eq!(board.active()[0].serial, 2);
     }
 
@@ -379,11 +398,11 @@ mod tests {
 
         // 0 → 1：Update（狀態轉為警報）。
         let signals = board.apply(&[eew("a", 2, 1)], now + 1_000, &[]);
-        assert_eq!(signals, vec![update(Status::Alert)]);
+        assert_eq!(signals, vec![update("a", Status::Alert, true)]);
 
         // 1 → 3：Update（狀態轉為取消）。
         let signals = board.apply(&[eew("a", 3, 3)], now + 2_000, &[]);
-        assert_eq!(signals, vec![update(Status::Cancel)]);
+        assert_eq!(signals, vec![update("a", Status::Cancel, false)]);
         assert_eq!(board.active()[0].status, Status::Cancel);
         assert_eq!(board.active()[0].cancelled_at, Some(now + 2_000));
     }
