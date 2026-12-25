@@ -62,8 +62,8 @@ pub enum FeedMessage {
     ReportDetail(Box<Report>),
     /// 載入失敗（測站或報告）。
     Failed { what: &'static str, reason: String },
-    /// 檔案重播開始；`total_secs` 是影格數（每秒一格）。
-    FileReplayStarted { start_ms: u64, total_secs: u64 },
+    /// 檔案重播開始。
+    FileReplayStarted { start_ms: u64 },
     /// 重播結束；`report_id` 為 `None` 表示檔案重播。
     ReplayEnded { report_id: Option<String> },
     /// 重播期間收到即時的新預警（真的地震）—— UI 要切回即時。
@@ -455,10 +455,7 @@ async fn run_file_replay(
         Arc::clone(wake),
         clock::now_millis(),
     )));
-    let _ = tx.send(FeedMessage::FileReplayStarted {
-        start_ms,
-        total_secs: frames.len() as u64,
-    });
+    let _ = tx.send(FeedMessage::FileReplayStarted { start_ms });
     wake();
 
     for (_, path) in frames {

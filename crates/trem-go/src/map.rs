@@ -344,6 +344,84 @@ fn point_in_polygon(point: Vec2, polygon: &Polygon) -> bool {
     })
 }
 
+/// 清掉環裡的退化點：相鄰重複、首尾重複、往返線段（`a → b → a`）——
+/// 與 `triangulate::push_ring` 的清理邏輯一致。
+fn clean_ring(ring: &[Vec2]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(ring.len());
+    for point in ring {
+        if out.last() == Some(point) {
+            continue;
+        }
+        out.push(*point);
+    }
+    while out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    loop {
+        let n = out.len();
+        if n < 3 {
+            return out;
+        }
+        let mut removed = false;
+        for i in 0..n {
+            let a = out[i];
+            let b = out[(i + 1) % n];
+            let c = out[(i + 2) % n];
+            if a == c && a != b {
+                // 由大到小移除，避免環狀索引下第二次 remove 越界。
+                let first = (i + 1) % n;
+                let second = (i + 2) % n;
+                let (hi, lo) = if first > second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                out.remove(hi);
+                out.remove(lo);
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            return out;
+        }
+    }
+}
+
+/// 把一個環轉成描邊用的開放折線（首尾同一個點）。
+///
+/// 不用 `PathShape::closed_line`：epaint 的封閉路徑對銳角用不截斷的 miter join，
+/// 遇到近 180° 折返的頂點（例如澎湖縣幾個細長小島）會把接角拉成無限長的尖刺。
+/// 開放路徑在銳角會把接角切掉，不會爆開；接縫放在轉角最小的頂點，
+/// 讓頭尾兩端的法線幾乎一致，看不出缺口。
+fn outline_points(ring: &[Vec2], view: MapView, rect: Rect) -> Option<Vec<Pos2>> {
+    let cleaned = clean_ring(ring);
+    let n = cleaned.len();
+    if n < 3 {
+        return None;
+    }
+    let mut seam = 0;
+    let mut straightest = f32::INFINITY;
+    for i in 0..n {
+        let prev = cleaned[(i + n - 1) % n];
+        let cur = cleaned[i];
+        let next = cleaned[(i + 1) % n];
+        let incoming = (cur - prev).normalized();
+        let outgoing = (next - cur).normalized();
+        // 1 - dot：0 代表完全直線，越小轉角越平。
+        let turn = 1.0 - incoming.dot(outgoing);
+        if turn < straightest {
+            straightest = turn;
+            seam = i;
+        }
+    }
+    let mut points: Vec<Pos2> = (0..n)
+        .map(|k| view.to_screen(cleaned[(seam + k) % n], rect))
+        .collect();
+    points.push(points[0]);
+    Some(points)
+}
+
 /// 把一層的多邊形轉成螢幕座標的 shape。
 fn push_layer(
     layer: &Layer,
@@ -383,8 +461,9 @@ fn push_layer(
                 continue;
             }
             for ring in &polygon.rings {
-                let points: Vec<Pos2> = ring.iter().map(|p| view.to_screen(*p, rect)).collect();
-                shapes.push(Shape::Path(PathShape::closed_line(points, stroke)));
+                if let Some(points) = outline_points(ring, view, rect) {
+                    shapes.push(Shape::Path(PathShape::line(points, stroke)));
+                }
             }
         }
     }
@@ -393,6 +472,7 @@ fn push_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::epaint::{TessellationOptions, Tessellator};
 
     /// 環的面積（shoelace）。
     ///
@@ -418,54 +498,6 @@ mod tests {
             sum += f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
         }
         sum.abs() * 0.5
-    }
-
-    /// 清掉退化點：相鄰重複、首尾重複、往返線段 —— 與 `triangulate::push_ring`
-    /// 的清理邏輯一致。
-    ///
-    /// `polygon.rings` 存的是未清理的原始環，所以測試這邊要自己清。
-    /// 不去掉首尾重複點的話，最後一條邊會退化成 `a → a`，
-    /// 在 [`self_intersects`] 裡會被當成與其他邊相交。
-    fn clean_ring(ring: &[Vec2]) -> Vec<Vec2> {
-        let mut out: Vec<Vec2> = Vec::with_capacity(ring.len());
-        for point in ring {
-            if out.last() == Some(point) {
-                continue;
-            }
-            out.push(*point);
-        }
-        while out.len() > 1 && out.first() == out.last() {
-            out.pop();
-        }
-        loop {
-            let n = out.len();
-            if n < 3 {
-                return out;
-            }
-            let mut removed = false;
-            for i in 0..n {
-                let a = out[i];
-                let b = out[(i + 1) % n];
-                let c = out[(i + 2) % n];
-                if a == c && a != b {
-                    // 由大到小移除，避免環狀索引下第二次 remove 越界。
-                    let first = (i + 1) % n;
-                    let second = (i + 2) % n;
-                    let (hi, lo) = if first > second {
-                        (first, second)
-                    } else {
-                        (second, first)
-                    };
-                    out.remove(hi);
-                    out.remove(lo);
-                    removed = true;
-                    break;
-                }
-            }
-            if !removed {
-                return out;
-            }
-        }
     }
 
     /// 三點的有號轉向（`f64`，理由同 `triangulate::cross`）。
@@ -725,5 +757,50 @@ mod tests {
         assert_eq!(hualien.code, Some(970), "花蓮市的鄉鎮代碼是 970");
         // 縣市層沒有 id。
         assert!(map.counties.districts.iter().all(|d| d.code.is_none()));
+    }
+
+    /// 描邊不能出現尖刺：以前 `PathShape::closed_line` 在澎湖縣兩個近 180° 折返的
+    /// 小島頂點會把接角拉到數百像素外，地圖上澎湖附近就多出幾條不知哪來的白線。
+    #[test]
+    fn outlines_never_spike_at_sharp_vertices() {
+        let map = Map::load().expect("底圖應該能載入");
+        let view = MapView {
+            center: project(119.65, 23.70),
+            zoom: 300.0,
+        };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 800.0));
+        let mut tessellator =
+            Tessellator::new(1.0, TessellationOptions::default(), [1, 1], Vec::new());
+        let mut checked = 0;
+        for layer in [&map.counties, &map.towns] {
+            for district in &layer.districts {
+                for polygon in &district.polygons {
+                    let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
+                    let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
+                    let allowed = Rect::from_min_max(min, max).expand(4.0);
+                    for ring in &polygon.rings {
+                        let Some(points) = outline_points(ring, view, rect) else {
+                            continue;
+                        };
+                        let mut mesh = Mesh::default();
+                        tessellator.tessellate_shape(
+                            Shape::Path(PathShape::line(points, Stroke::new(1.0, Color32::WHITE))),
+                            &mut mesh,
+                        );
+                        for vertex in &mesh.vertices {
+                            assert!(
+                                allowed.contains(vertex.pos),
+                                "{} 的邊界出現超出範圍的頂點 {:?}（允許 {:?}）",
+                                district.name,
+                                vertex.pos,
+                                allowed
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 400, "應該檢查到四百多個環");
     }
 }

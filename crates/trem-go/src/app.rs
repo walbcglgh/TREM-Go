@@ -134,8 +134,6 @@ struct ReplayUi {
     report_id: Option<String>,
     /// 重播時鐘 —— 預警過期、取消超時都依它判斷。
     clock: ReplayClock,
-    /// 檔案重播的總秒數（影格數）；報告重播為 `None`。
-    file_total_secs: Option<u64>,
 }
 
 /// 一個測站。
@@ -741,11 +739,8 @@ impl TremGo {
                     self.last_event_ms = clock::now_millis();
                     self.apply_shake(report);
                 }
-                FeedMessage::FileReplayStarted {
-                    start_ms,
-                    total_secs,
-                } => {
-                    self.enter_file_replay(start_ms, total_secs);
+                FeedMessage::FileReplayStarted { start_ms } => {
+                    self.enter_file_replay(start_ms);
                 }
                 FeedMessage::ReplayEnded { report_id } => {
                     self.on_replay_ended(report_id.as_deref());
@@ -840,18 +835,16 @@ impl TremGo {
         self.replay = Some(ReplayUi {
             report_id: Some(report_id),
             clock: ReplayClock::new(start_ms, clock::now_millis()),
-            file_total_secs: None,
         });
         self.reset_live_state();
         self.connection = Connection::Replaying;
     }
 
     /// 進入檔案重播（啟動時在 `replay/` 找到影格）。
-    fn enter_file_replay(&mut self, start_ms: u64, total_secs: u64) {
+    fn enter_file_replay(&mut self, start_ms: u64) {
         self.replay = Some(ReplayUi {
             report_id: None,
             clock: ReplayClock::new(start_ms, clock::now_millis()),
-            file_total_secs: Some(total_secs),
         });
         self.reset_live_state();
         self.connection = Connection::Replaying;
@@ -2134,11 +2127,8 @@ impl TremGo {
     fn right_event_cards(&mut self, ui: &mut Ui) {
         let now = self.now_ms();
         let mut stop_replay = false;
-        if let Some(replay) = self.replay.as_ref() {
-            let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
-            if replay_pill(ui, elapsed, replay.file_total_secs) {
-                stop_replay = true;
-            }
+        if self.replay.is_some() && replay_pill(ui) {
+            stop_replay = true;
         }
         if stop_replay {
             self.stop_replay();
@@ -4272,7 +4262,7 @@ fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 }
 
 /// 重播中的狀態膠囊 —— 黃底黑字，右邊是正方形停止按鈕；按下時回傳 `true`。
-fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> bool {
+fn replay_pill(ui: &mut Ui) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 40.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, theme::RADIUS_PILL, theme::EEW_WARN);
@@ -4288,14 +4278,6 @@ fn replay_pill(ui: &mut Ui, elapsed_secs: u64, file_total_secs: Option<u64>) -> 
     let stop_rect =
         Rect::from_center_size(pos2(rect.max.x - 26.0, rect.center().y), Vec2::splat(28.0));
     let stop = ui.interact(stop_rect, ui.scope_id().with("replay-stop"), Sense::click());
-    let total = file_total_secs.unwrap_or(600);
-    ui.painter().text(
-        pos2(stop_rect.min.x - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("{elapsed_secs} / {total} 秒"),
-        theme::body(11.0),
-        theme::fade(theme::BLACK, 0.65),
-    );
     let fill = if stop.is_pointer_button_down_on() {
         theme::fade(theme::BLACK, 0.28)
     } else if stop.hovered() {
@@ -4371,6 +4353,32 @@ fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
         theme::TEXT,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 依序試不同字級，回傳第一個塞得進 `max_width` 的字級與文字；
+/// 都塞不下才用最小字級截斷並加上「…」。
+fn fit_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: fn(f32) -> FontId,
+    sizes: &[f32],
+    max_width: f32,
+) -> (String, FontId) {
+    for &size in sizes {
+        let candidate = font(size);
+        let width = painter
+            .layout_no_wrap(text.to_string(), candidate.clone(), theme::TEXT)
+            .size()
+            .x;
+        if width <= max_width {
+            return (text.to_string(), candidate);
+        }
+    }
+    let fallback = font(sizes.last().copied().unwrap_or(12.0));
+    (
+        truncate_to_width(painter, text, &fallback, max_width),
+        fallback,
+    )
 }
 
 /// 把文字截到指定寬度，超出時以「…」結尾。
@@ -5153,7 +5161,7 @@ fn report_drawer_item(
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
-    let body_h = if featured { 110.0 } else { 60.0 };
+    let body_h = if featured { 112.0 } else { 64.0 };
     let footer_h = if selected { 38.0 } else { 0.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::click());
@@ -5180,9 +5188,9 @@ fn report_drawer_item(
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
 
     if featured {
-        let badge_side = 62.0;
+        let badge_side = 60.0;
         let badge = Rect::from_min_size(
-            pos2(body.min.x + 12.0, body.min.y + 10.0),
+            pos2(body.min.x + 12.0, body.min.y + 12.0),
             Vec2::splat(badge_side),
         );
         painter.rect_filled(
@@ -5194,49 +5202,76 @@ fn report_drawer_item(
             badge.center(),
             Align2::CENTER_CENTER,
             theme::intensity_label(level),
-            theme::bold(36.0),
+            theme::bold(34.0),
             theme::intensity_text_color(level),
-        );
-        painter.text(
-            pos2(badge.center().x, body.max.y - 13.0),
-            Align2::CENTER_CENTER,
-            "觀測最大震度",
-            theme::body(10.5),
-            theme::fade(theme::TEXT, 0.55),
         );
 
         let left = badge.max.x + 12.0;
         let right = body.max.x - 12.0;
-        let max_w = (right - left).max(0.0);
-        let loc_font = theme::bold(18.0);
-        let loc = truncate_to_width(&painter, item.loc.as_str(), &loc_font, max_w);
         painter.text(
-            pos2(left, body.min.y + 26.0),
+            pos2(left, body.min.y + 32.0),
+            Align2::LEFT_CENTER,
+            format!("M{:.1}", item.mag),
+            theme::bold(26.0),
+            theme::TEXT,
+        );
+        // 「最新」標籤：列表照時間新到舊排，第一張卡標出來讓順序一眼可讀。
+        let pill_font = theme::bold(10.5);
+        let pill_text_w = painter
+            .layout_no_wrap("最新".to_string(), pill_font.clone(), theme::WAVE_P)
+            .size()
+            .x;
+        let pill = Rect::from_min_size(
+            pos2(right - pill_text_w - 16.0, body.min.y + 22.0),
+            Vec2::new(pill_text_w + 16.0, 20.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(0x66, 0xbb, 0xff, 0x2c),
+        );
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            "最新",
+            pill_font,
+            theme::WAVE_P,
+        );
+        let meta = format!(
+            "{} · 深度 {:.1} km",
+            clock::format_short(item.time),
+            item.depth
+        );
+        let (meta, meta_font) = fit_text(
+            &painter,
+            &meta,
+            theme::body,
+            &[12.0, 11.5, 11.0, 10.5],
+            (right - left).max(0.0),
+        );
+        painter.text(
+            pos2(left, body.min.y + 62.0),
+            Align2::LEFT_CENTER,
+            meta,
+            meta_font,
+            theme::MUTED,
+        );
+
+        // 地點橫跨整張卡片，不再被規模擠到截斷。
+        let loc_max_w = (body.width() - 28.0).max(0.0);
+        let (loc, loc_font) = fit_text(
+            &painter,
+            item.loc.as_str(),
+            theme::bold,
+            &[17.0, 16.0, 15.0, 14.0, 13.0, 12.0],
+            loc_max_w,
+        );
+        painter.text(
+            pos2(body.min.x + 14.0, body.max.y - 22.0),
             Align2::LEFT_CENTER,
             loc,
             loc_font,
             theme::TEXT,
-        );
-        painter.text(
-            pos2(left, body.min.y + 48.0),
-            Align2::LEFT_CENTER,
-            clock::format_short(item.time),
-            theme::body(12.0),
-            theme::MUTED,
-        );
-        painter.text(
-            pos2(left, body.max.y - 22.0),
-            Align2::LEFT_CENTER,
-            format!("M{:.1}", item.mag),
-            theme::bold(20.0),
-            theme::TEXT,
-        );
-        painter.text(
-            pos2(right, body.max.y - 22.0),
-            Align2::RIGHT_CENTER,
-            format!("深度 {:.1} km", item.depth),
-            theme::body(12.0),
-            theme::MUTED,
         );
     } else {
         let badge_side = 44.0;
@@ -5246,7 +5281,7 @@ fn report_drawer_item(
         );
         painter.rect_filled(
             badge,
-            CornerRadius::same(9),
+            CornerRadius::same(10),
             theme::INTENSITY[level as usize],
         );
         painter.text(
@@ -5256,39 +5291,58 @@ fn report_drawer_item(
             theme::bold(22.0),
             theme::intensity_text_color(level),
         );
-        let right = body.max.x - 10.0;
-        let mag_font = theme::bold(15.0);
+
+        let left = badge.max.x + 10.0;
+        let right = body.max.x - 12.0;
+        let content_w = (right - left).max(0.0);
+
+        // 地點單獨佔一整行，字級自動縮到放得下為止。
+        let (loc, loc_font) = fit_text(
+            &painter,
+            item.loc.as_str(),
+            theme::bold,
+            &[14.5, 14.0, 13.5, 13.0, 12.5, 12.0, 11.0],
+            content_w,
+        );
+        painter.text(
+            pos2(left, body.min.y + 21.0),
+            Align2::LEFT_CENTER,
+            loc,
+            loc_font,
+            theme::TEXT,
+        );
+
+        // 第二行：左邊時間與深度、右邊規模。
+        let mag_font = theme::bold(14.5);
         let mag_text = format!("M{:.1}", item.mag);
         let mag_w = painter
             .layout_no_wrap(mag_text.clone(), mag_font.clone(), theme::TEXT)
             .size()
             .x;
         painter.text(
-            pos2(right, body.center().y),
+            pos2(right, body.min.y + 44.0),
             Align2::RIGHT_CENTER,
             mag_text,
             mag_font,
             theme::TEXT,
         );
-        let left = badge.max.x + 10.0;
-        let max_w = (right - mag_w - 8.0 - left).max(0.0);
-        let loc_font = theme::bold(14.5);
-        let loc = truncate_to_width(&painter, item.loc.as_str(), &loc_font, max_w);
-        painter.text(
-            pos2(left, body.center().y - 9.0),
-            Align2::LEFT_CENTER,
-            loc,
-            loc_font,
-            theme::TEXT,
+        let meta = format!(
+            "{} · 深度 {:.1} km",
+            clock::format_short(item.time),
+            item.depth
         );
-        let sub_font = theme::body(11.0);
-        let sub = format!("{} · {:.1} km", clock::format_short(item.time), item.depth);
-        let sub = truncate_to_width(&painter, &sub, &sub_font, max_w);
+        let (meta, meta_font) = fit_text(
+            &painter,
+            &meta,
+            theme::body,
+            &[11.5, 11.0, 10.5, 10.0],
+            (content_w - mag_w - 8.0).max(0.0),
+        );
         painter.text(
-            pos2(left, body.center().y + 10.0),
+            pos2(left, body.min.y + 44.0),
             Align2::LEFT_CENTER,
-            sub,
-            sub_font,
+            meta,
+            meta_font,
             theme::MUTED,
         );
     }
