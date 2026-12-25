@@ -32,8 +32,7 @@ use std::sync::Arc;
 
 const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
-const NOTO_SANS_TC: &[u8] = include_bytes!("../assets/fonts/NotoSansTC.ttf");
-const NOTO_SANS_TC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansTC-Bold.ttf");
+const HUNINN: &[u8] = include_bytes!("../assets/fonts/jf-openhuninn-2.1.ttf");
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
 fn main() -> eframe::Result<()> {
@@ -162,7 +161,8 @@ fn apply_autostart(enabled: bool) {
 
 /// 註冊字型。
 ///
-/// Lato 排拉丁字母與數字，Noto Sans TC 補中文 —— 與 TREM-Tauri 舊版的字體組合一致。
+/// Lato 排拉丁字母與數字，jf open 粉圓（open huninn 2.1）補中文 ——
+/// 粉圓是圓體、只有單一字重，中文粗體沿用同一字重（拉丁與數字仍用 Lato Bold）。
 /// 兩者都編譯進執行檔，不依賴系統字型。
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -175,25 +175,21 @@ fn install_fonts(ctx: &egui::Context) {
         Arc::new(FontData::from_static(LATO_BOLD)),
     );
     fonts.font_data.insert(
-        theme::FONT_NOTO.to_string(),
-        Arc::new(FontData::from_static(NOTO_SANS_TC)),
-    );
-    fonts.font_data.insert(
-        theme::FONT_NOTO_BOLD.to_string(),
-        Arc::new(FontData::from_static(NOTO_SANS_TC_BOLD)),
+        theme::FONT_HUNINN.to_string(),
+        Arc::new(FontData::from_static(HUNINN)),
     );
 
-    // Lato 優先，Noto 當 fallback，最後才是 egui 內建字型。
+    // Lato 優先，粉圓當 fallback，最後才是 egui 內建字型。
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         let chain = fonts.families.entry(family).or_default();
-        chain.insert(0, theme::FONT_NOTO.to_string());
+        chain.insert(0, theme::FONT_HUNINN.to_string());
         chain.insert(0, theme::FONT_LATO.to_string());
     }
     fonts.families.insert(
         FontFamily::Name(theme::FONT_LATO_BOLD.into()),
         vec![
             theme::FONT_LATO_BOLD.to_string(),
-            theme::FONT_NOTO_BOLD.to_string(),
+            theme::FONT_HUNINN.to_string(),
         ],
     );
 

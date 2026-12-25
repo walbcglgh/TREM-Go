@@ -136,10 +136,23 @@ struct ReplayUi {
     clock: ReplayClock,
 }
 
+/// RTS 摘要（TREM-Lite `ui.rtsInfo`）：整體搖晃程度與觸發測站數。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RtsSummary {
+    /// 全臺測站計測震度換算的搖晃程度（見 [`shake_level`]）。
+    level: u32,
+    /// 觸發中的測站數。
+    trigger: u32,
+}
+
 /// 一個測站。
 struct Station {
     id: String,
     plane: Vec2,
+    /// 經度（搖晃程度以 0.05° 網格彙整，需要原始經緯度）。
+    lon: f64,
+    /// 緯度。
+    lat: f64,
     /// 測站落在哪個偵測框。
     box_id: Option<u32>,
     /// 鄉鎮代碼（`region.json` 的 code）。
@@ -322,6 +335,8 @@ pub struct TremGo {
     stations: Vec<Station>,
     /// 各測站的即時讀數，鍵為裝置 ID。
     reading: HashMap<String, RtsStationRaw>,
+    /// RTS 摘要（level／trigger），顯示在「即時地動資料」下方。
+    rts_info: RtsSummary,
     /// RTS 測站音效狀態機（PGA／震度門檻）。
     rts_audio: RtsAudio,
     /// RTS 自行追蹤中的地震 `[lat, lon, depth_km, origin_s]`。
@@ -437,6 +452,7 @@ impl TremGo {
             board: EewBoard::default(),
             stations: Vec::new(),
             reading: HashMap::new(),
+            rts_info: RtsSummary::default(),
             rts_audio: RtsAudio::default(),
             rts_eq: Vec::new(),
             reports: Vec::new(),
@@ -818,6 +834,7 @@ impl TremGo {
     fn reset_live_state(&mut self) {
         self.board = EewBoard::default();
         self.reading.clear();
+        self.rts_info = RtsSummary::default();
         self.rts_eq.clear();
         self.rts_audio = RtsAudio::default();
         self.clf_probs = None;
@@ -928,6 +945,8 @@ impl TremGo {
             .map(|record| Station {
                 id: record.id,
                 plane: project(record.lon, record.lat),
+                lon: record.lon,
+                lat: record.lat,
                 box_id: boxes::box_of(record.lon, record.lat),
                 code: record.code,
                 working: record.work == 1,
@@ -1080,6 +1099,13 @@ impl TremGo {
                     self.focus_event_key.clear();
                 }
                 self.rts_was_alert = alert;
+                self.rts_info = RtsSummary {
+                    level: shake_level(self.stations.iter().filter_map(|station| {
+                        let raw = frame.stations.get(&station.id)?;
+                        Some((station.lon, station.lat, raw.i))
+                    })),
+                    trigger: frame.stations.values().filter(|raw| raw.is_alert()).count() as u32,
+                };
                 self.reading = frame.stations;
                 self.rts_eq = frame.eq;
                 self.revision += 1;
@@ -2098,6 +2124,11 @@ impl TremGo {
 
                 // 3) 即時地動資料島 —— 固定顯示「我的測站」。
                 self.paint_station_island(&mut col, col_w);
+                // 地震報告收起來時，在下方補上 TREM-Lite 風格的 level／trigger 摘要盒；
+                // 報告展開時只留「即時地動資料」卡。
+                if !self.reports_expanded {
+                    self.paint_rts_info(&mut col, col_w);
+                }
             });
 
         if toggle {
@@ -2322,7 +2353,6 @@ impl TremGo {
                 .unwrap_or_else(|| "我的測站".to_string())
         });
         let reading = self.reading.get(&id);
-        let trigger = self.reading.values().filter(|raw| raw.is_alert()).count();
 
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, STATION_CARD_H), Sense::hover());
         let painter = ui.painter();
@@ -2345,18 +2375,6 @@ impl TremGo {
             "即時地動資料",
             theme::bold(12.5),
             theme::fade(theme::TEXT, 0.85),
-        );
-        let trigger_color = if trigger > 0 {
-            theme::EEW_WARN
-        } else {
-            theme::MUTED
-        };
-        painter.text(
-            pos2(rect.max.x - 12.0, header_y),
-            Align2::RIGHT_CENTER,
-            format!("觸發 {trigger}"),
-            theme::body(11.5),
-            trigger_color,
         );
 
         let badge = Rect::from_min_size(
@@ -2416,6 +2434,63 @@ impl TremGo {
             id.as_str(),
             theme::body(10.5),
             theme::FAINT,
+        );
+    }
+
+    /// 「即時地動資料」下方的 RTS 摘要盒 —— 對齊 TREM-Lite `.legacy-rts-info`：
+    /// 兩列 key/value（`level` 搖晃程度、`trigger` 觸發測站數），小圓角深色底。
+    /// 展開地震報告清單時不畫（見 [`Self::right_islands`]）。
+    fn paint_rts_info(&self, ui: &mut Ui, width: f32) {
+        const BOX_W: f32 = 96.0;
+        const BOX_H: f32 = 44.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BOX_H), Sense::hover());
+        let card = Rect::from_min_size(rect.min, Vec2::new(BOX_W.min(rect.width()), BOX_H));
+        let painter = ui.painter();
+        painter.rect_filled(
+            card,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 242),
+        );
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(10),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            egui::StrokeKind::Inside,
+        );
+        let label_font = theme::body(11.0);
+        let value_font = theme::bold(11.5);
+        let trigger_color = if self.rts_info.trigger > 0 {
+            theme::EEW_WARN
+        } else {
+            theme::TEXT
+        };
+        let draw_row = |label: &str, value: String, color: Color32, y: f32| {
+            painter.text(
+                pos2(card.min.x + 10.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                label_font.clone(),
+                theme::FAINT,
+            );
+            painter.text(
+                pos2(card.max.x - 10.0, y),
+                Align2::RIGHT_CENTER,
+                value,
+                value_font.clone(),
+                color,
+            );
+        };
+        draw_row(
+            "level",
+            self.rts_info.level.to_string(),
+            theme::TEXT,
+            card.min.y + 13.0,
+        );
+        draw_row(
+            "trigger",
+            self.rts_info.trigger.to_string(),
+            trigger_color,
+            card.min.y + 31.0,
         );
     }
 
@@ -4314,13 +4389,17 @@ fn update_pill(ui: &mut Ui, version: &str) -> Response {
     response
 }
 
-/// 膠囊按鈕。
+/// 音效試聽膠囊按鈕 —— 左邊是自繪的播放三角形（字型沒有 ▶ 符號），右邊是文字。
 fn pill_button(ui: &mut Ui, text: &str) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), theme::bold(13.0), theme::TEXT);
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + Vec2::new(20.0, 10.0), Sense::click());
+    let icon_w = 8.0;
+    let icon_gap = 6.0;
+    let (rect, response) = ui.allocate_exact_size(
+        galley.size() + Vec2::new(icon_w + icon_gap + 20.0, 10.0),
+        Sense::click(),
+    );
     let fill = if response.is_pointer_button_down_on() {
         theme::SURFACE.linear_multiply(1.45)
     } else if response.hovered() {
@@ -4329,8 +4408,26 @@ fn pill_button(ui: &mut Ui, text: &str) -> Response {
         theme::SURFACE
     };
     ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+    let content_w = icon_w + icon_gap + galley.size().x;
+    let start_x = rect.center().x - content_w * 0.5;
+    let cy = rect.center().y;
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            pos2(start_x, cy - 4.5),
+            pos2(start_x + icon_w, cy),
+            pos2(start_x, cy + 4.5),
+        ],
+        theme::TEXT,
+        Stroke::NONE,
+    ));
+    ui.painter().galley(
+        pos2(
+            start_x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme::TEXT,
+    );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -4412,6 +4509,30 @@ fn station_place(station: &Station) -> String {
         Some((county, town)) => format!("{county}{town}"),
         None => "未知測站".to_string(),
     }
+}
+
+/// TREM-Lite 的 `shakeLevel`：各測站計測震度依 0.05° 網格取最強，
+/// 超過 0 的部分以 1.5 次方加總再乘 1.4 取整 —— 代表整體搖晃程度（`level`）。
+fn shake_level(points: impl Iterator<Item = (f64, f64, f32)>) -> u32 {
+    const CELL: f64 = 0.05;
+    let mut grid: HashMap<(i32, i32), f32> = HashMap::new();
+    for (lon, lat, intensity) in points {
+        if !intensity.is_finite() {
+            continue;
+        }
+        let key = ((lon / CELL).floor() as i32, (lat / CELL).floor() as i32);
+        let cell = grid.entry(key).or_insert(f32::NEG_INFINITY);
+        if intensity > *cell {
+            *cell = intensity;
+        }
+    }
+    let sum: f64 = grid
+        .values()
+        .map(|intensity| f64::from(*intensity))
+        .filter(|intensity| *intensity > 0.0)
+        .map(|intensity| intensity.powf(1.5))
+        .sum();
+    (sum * 1.4).round() as u32
 }
 
 /// 畫簡單的 logo —— 白色圓框加上震波折線，與 assets/logo.svg 的單色標誌一致。
@@ -5138,7 +5259,7 @@ fn audio_row(
         if setting_switch(ui, value) {
             changed = true;
         }
-        if pill_button(ui, "▶ 試聽").clicked() {
+        if pill_button(ui, "試聽").clicked() {
             preview = true;
         }
     });
@@ -5401,4 +5522,24 @@ fn report_drawer_item(
         let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shake_level_matches_trem_lite() {
+        // 同一 0.05° 網格只取最強（2.0 → 2^1.5 = 2.828），負值不加；
+        // 另一格 1.0 再加 1；總和 3.828 × 1.4 = 5.36 → 5。
+        let points = [
+            (121.000, 23.000, 1.0_f32),
+            (121.010, 23.010, 2.0_f32),
+            (121.020, 23.020, -0.5_f32),
+            (121.100, 23.100, 1.0_f32),
+        ];
+        assert_eq!(shake_level(points.into_iter()), 5);
+        assert_eq!(shake_level([(121.0, 23.0, 0.0_f32)].into_iter()), 0);
+        assert_eq!(shake_level([(121.0, 23.0, f32::NAN)].into_iter()), 0);
+    }
 }
