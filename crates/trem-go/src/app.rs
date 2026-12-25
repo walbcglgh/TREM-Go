@@ -209,8 +209,12 @@ enum UpdateState {
     Checking,
     /// 已經是最新版。
     UpToDate { current: String },
-    /// 有新版本，等使用者決定要不要下載。
-    Available { version: String },
+    /// 有可下載的版本（`versions` 依版本新到舊排序，第一筆是最新版），
+    /// `selected` 是目前在下拉選單選中的版本。
+    Available {
+        versions: Vec<String>,
+        selected: String,
+    },
     /// 正在下載更新。
     Downloading { version: String },
     /// 下載完成、等待重新啟動套用。
@@ -762,8 +766,10 @@ impl TremGo {
                 UpdateEvent::UpToDate { current } => {
                     self.update_state = UpdateState::UpToDate { current };
                 }
-                UpdateEvent::Available { version } => {
-                    self.update_state = UpdateState::Available { version };
+                UpdateEvent::Available { versions } => {
+                    if let Some(selected) = versions.first().cloned() {
+                        self.update_state = UpdateState::Available { versions, selected };
+                    }
                 }
                 UpdateEvent::Downloading { version } => {
                     self.update_state = UpdateState::Downloading { version };
@@ -3079,6 +3085,7 @@ impl TremGo {
         let mut download = false;
         let mut dismiss = false;
         let mut restart = false;
+        let mut picked: Option<String> = None;
         let (status, _, can_download, can_restart) = match &state {
             UpdateState::Idle => (
                 "按「檢查更新」看看有沒有新版本。".to_string(),
@@ -3093,12 +3100,18 @@ impl TremGo {
                 false,
                 false,
             ),
-            UpdateState::Available { version } => (
-                format!("發現新版本 {version}，要下載嗎？"),
-                SET_TEXT,
-                true,
-                false,
-            ),
+            UpdateState::Available { versions, selected } => {
+                let latest = versions
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(selected.as_str());
+                let status = if selected == latest {
+                    format!("發現新版本 {selected}，要下載嗎？")
+                } else {
+                    format!("已選擇版本 {selected}（最新為 {latest}），要下載嗎？")
+                };
+                (status, SET_TEXT, true, false)
+            }
             UpdateState::Downloading { version } => {
                 (format!("正在下載更新 {version}…"), SET_MUTED, false, false)
             }
@@ -3133,6 +3146,39 @@ impl TremGo {
                             .color(SET_MUTED),
                     );
                 });
+                let version_options = match &state {
+                    UpdateState::Available { versions, selected } if versions.len() > 1 => {
+                        Some((versions, selected.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((versions, selected)) = version_options {
+                    let mut chosen = selected;
+                    settings_row_split(
+                        ui,
+                        true,
+                        "下載版本",
+                        Some("預設為最新版，可改選想安裝的版本"),
+                        |ui| {
+                            let options: Vec<(String, String)> = versions
+                                .iter()
+                                .enumerate()
+                                .map(|(index, version)| {
+                                    (version.clone(), version_option_label(version, index == 0))
+                                })
+                                .collect();
+                            if setting_dropdown(
+                                ui,
+                                egui::Id::unique("settings-update-version-popup"),
+                                216.0,
+                                &options,
+                                &mut chosen,
+                            ) {
+                                picked = Some(chosen.clone());
+                            }
+                        },
+                    );
+                }
                 settings_row_split(ui, true, "更新狀態", Some(status.as_str()), |ui| {
                     if can_restart && setting_button(ui, "立即重新啟動", false).clicked() {
                         restart = true;
@@ -3165,6 +3211,18 @@ impl TremGo {
         });
         self.config.update.auto_restart = auto_restart;
 
+        if let Some(version) = picked {
+            let versions = match &self.update_state {
+                UpdateState::Available { versions, .. } => Some(versions.clone()),
+                _ => None,
+            };
+            if let Some(versions) = versions {
+                self.update_state = UpdateState::Available {
+                    versions,
+                    selected: version,
+                };
+            }
+        }
         if check_clicked {
             self.update_state = UpdateState::Checking;
             self.updater.check();
@@ -3178,9 +3236,11 @@ impl TremGo {
         if !download {
             return;
         }
-        if let UpdateState::Available { version } = state {
-            self.update_state = UpdateState::Downloading { version };
-            self.updater.download();
+        if let UpdateState::Available { selected, .. } = self.update_state.clone() {
+            self.update_state = UpdateState::Downloading {
+                version: selected.clone(),
+            };
+            self.updater.download(&selected);
         }
     }
 
@@ -4346,12 +4406,12 @@ fn station_place(station: &Station) -> String {
     }
 }
 
-/// 畫簡單的 logo —— 深色圓底加上藍色震波，與 assets/logo.svg 一致。
+/// 畫簡單的 logo —— 白色圓框加上震波折線，與 assets/logo.svg 的單色標誌一致。
 fn paint_logo(painter: &egui::Painter, rect: Rect) {
     let center = rect.center();
     let side = rect.width().min(rect.height());
     let radius = (side / 2.0 - 4.0).max(6.0);
-    painter.circle_stroke(center, radius, Stroke::new(2.0, theme::WAVE_P));
+    painter.circle_stroke(center, radius, Stroke::new(2.0, theme::TEXT));
     let w = radius * 1.3;
     let h = radius * 0.58;
     let points = [
@@ -4363,7 +4423,7 @@ fn paint_logo(painter: &egui::Painter, rect: Rect) {
         pos2(center.x + w * 0.5, center.y),
     ];
     for pair in points.windows(2) {
-        painter.line_segment([pair[0], pair[1]], Stroke::new(2.4, theme::WAVE_P));
+        painter.line_segment([pair[0], pair[1]], Stroke::new(2.4, theme::TEXT));
     }
 }
 
@@ -4732,11 +4792,40 @@ fn idle_map_label(value: IdleMap) -> &'static str {
 
 /// 「無地震時顯示」下拉選單 —— 外觀、高度（34px）與箭頭對齊上面的「測站」欄位。
 fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
+    let options = [
+        (IdleMap::Report, idle_map_label(IdleMap::Report).to_string()),
+        (IdleMap::Rts, idle_map_label(IdleMap::Rts).to_string()),
+    ];
+    setting_dropdown(
+        ui,
+        egui::Id::unique("settings-idle-map-popup"),
+        216.0,
+        &options,
+        value,
+    )
+}
+
+/// 更新版本選項文字（最新版加上標記）。
+fn version_option_label(version: &str, latest: bool) -> String {
+    if latest {
+        format!("v{version}（最新）")
+    } else {
+        format!("v{version}")
+    }
+}
+
+/// 設定頁的下拉欄位 —— 34px 高、自繪箭頭與選單，選項為（值, 顯示文字）。
+/// 回傳是否變更了選取值。
+fn setting_dropdown<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    popup_id: egui::Id,
+    width: f32,
+    options: &[(T, String)],
+    value: &mut T,
+) -> bool {
     let mut changed = false;
-    let popup_id = egui::Id::unique("settings-idle-map-popup");
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 
-    let width = 216.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
     let fill = if is_open {
         Color32::from_rgb(0x26, 0x26, 0x2a)
@@ -4757,7 +4846,12 @@ fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
         egui::StrokeKind::Inside,
     );
     let font = theme::body(13.5);
-    let shown = truncate_to_width(painter, idle_map_label(*value), &font, width - 42.0);
+    let label = options
+        .iter()
+        .find(|entry| entry.0 == *value)
+        .map(|entry| entry.1.as_str())
+        .unwrap_or("");
+    let shown = truncate_to_width(painter, label, &font, width - 42.0);
     painter.text(
         pos2(rect.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -4793,11 +4887,8 @@ fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
         .frame(frame)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .show(|ui| {
-            for (opt, label) in [
-                (IdleMap::Report, "地震報告"),
-                (IdleMap::Rts, "即時測站（RTS）"),
-            ] {
-                let selected = *value == opt;
+            for (option, label) in options {
+                let selected = *option == *value;
                 let row_w = ui.available_width().max(width - 10.0);
                 let (row, mut resp) =
                     ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
@@ -4825,8 +4916,8 @@ fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
                     SET_TEXT,
                 );
                 if resp.clicked() {
-                    if *value != opt {
-                        *value = opt;
+                    if *value != *option {
+                        *value = (*option).clone();
                         changed = true;
                     }
                     resp.set_close();

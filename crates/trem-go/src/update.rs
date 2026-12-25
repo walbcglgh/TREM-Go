@@ -1,9 +1,10 @@
 //! 更新 —— 對齊 TREM-Lite 的更新流程，但改成手動檢查。
 //!
 //! 不在背景自動檢查或下載：使用者在「設定 → 更新」按「檢查更新」才會去抓
-//! GitHub Releases 的 `latest.json`（Tauri updater 格式）；有新版本時先問要不要
-//! 下載，確認後才下載對應平台的壓縮檔、驗 minisign 簽章、解壓並寫下版本檔，
-//! 下次啟動或重新啟動前由 [`apply_staged`] 換掉目前的執行檔。
+//! GitHub Releases 的版本清單（每個 release 的 `latest.json`，Tauri updater
+//! 格式）；有比目前新的版本時列出可選版本（預設最新版），確認後才下載所選
+//! 版本的平台壓縮檔、驗 minisign 簽章、解壓並寫下版本檔，下次啟動或重新啟動
+//! 前由 [`apply_staged`] 換掉目前的執行檔。
 //!
 //! 下載完成後，UI 在「安靜」時（沒有預警、測站觸發、重播，且最後事件已過
 //! 5 分鐘）自動重新啟動；或由使用者按提示立即重啟。
@@ -12,6 +13,7 @@ use crate::config::UpdateConfig;
 use base64::Engine as _;
 use semver::Version;
 use serde::Deserialize;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 /// 最後事件過多久才算安靜。
 pub const QUIET_MS: u64 = 5 * 60 * 1_000;
 
+/// 列出 GitHub Releases 時一次抓幾筆。
+const RELEASES_PER_PAGE: usize = 20;
+
 /// `latest.json` 的內容（Tauri updater 格式）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
@@ -32,10 +37,17 @@ pub struct Manifest {
 }
 
 /// 某個平台的更新檔。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PlatformRelease {
     pub signature: String,
     pub url: String,
+}
+
+/// 一個可以下載的版本 —— 版本號與這個平台的更新檔。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableVersion {
+    pub version: String,
+    pub release: PlatformRelease,
 }
 
 /// 更新器傳給 UI 的狀態。
@@ -45,8 +57,8 @@ pub enum UpdateEvent {
     Checking,
     /// 已經是最新版。
     UpToDate { current: String },
-    /// 有新版本可以下載 —— 等使用者確認後才下載。
-    Available { version: String },
+    /// 有可下載的版本（依版本新到舊排序，第一筆是最新版）—— 等使用者選好版本並確認後才下載。
+    Available { versions: Vec<String> },
     /// 開始下載更新。
     Downloading { version: String },
     /// 下載完成、驗簽通過，下次啟動會套用。
@@ -57,10 +69,10 @@ pub enum UpdateEvent {
 
 /// UI 傳給更新執行緒的命令。
 enum UpdateCommand {
-    /// 只檢查有沒有新版本（抓 `latest.json`，不下載）。
+    /// 只檢查有沒有新版本（抓版本清單，不下載）。
     Check,
-    /// 下載上次檢查到的新版本。
-    Download,
+    /// 下載上次檢查到、使用者選定的版本。
+    Download { version: String },
 }
 
 /// 更新執行緒 —— 只在 UI 要求時才動作。
@@ -94,9 +106,11 @@ impl Updater {
         let _ = self.commands.send(UpdateCommand::Check);
     }
 
-    /// 請更新執行緒下載上次檢查到的新版本。
-    pub fn download(&self) {
-        let _ = self.commands.send(UpdateCommand::Download);
+    /// 請更新執行緒下載上次檢查到、使用者選定的版本。
+    pub fn download(&self, version: &str) {
+        let _ = self.commands.send(UpdateCommand::Download {
+            version: version.to_string(),
+        });
     }
 
     /// 把目前為止收到的更新狀態全部取出。
@@ -138,15 +152,45 @@ fn exe_path() -> Option<PathBuf> {
         .or_else(|| std::env::current_exe().ok())
 }
 
+/// 解析版本字串（容許 `v` 開頭，例如標籤 `v0.1.14`）。
+fn parse_version(raw: &str) -> Option<Version> {
+    Version::parse(raw.trim().trim_start_matches(['v', 'V'])).ok()
+}
+
 /// 遠端版本是否比目前版本新。
 pub fn is_newer(remote: &str, current: &str) -> bool {
-    match (
-        Version::parse(remote.trim()),
-        Version::parse(current.trim()),
-    ) {
-        (Ok(remote), Ok(current)) => remote > current,
+    match (parse_version(remote), parse_version(current)) {
+        (Some(remote), Some(current)) => remote > current,
         _ => false,
     }
+}
+
+/// 比較兩個版本字串（新到舊排序用）；無法解析時視為相等。
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    match (parse_version(a), parse_version(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => Ordering::Equal,
+    }
+}
+
+/// 由更新清單網址推導 GitHub Releases API 網址；不是 GitHub Releases 時回傳 `None`。
+///
+/// 例如 `https://github.com/OWNER/REPO/releases/latest/download/latest.json`
+/// → `https://api.github.com/repos/OWNER/REPO/releases?per_page=20`。
+pub fn releases_api_url(endpoint: &str) -> Option<String> {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("https://github.com/")
+        .or_else(|| endpoint.trim().strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() || parts.next()? != "releases" {
+        return None;
+    }
+    Some(format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases?per_page={RELEASES_PER_PAGE}"
+    ))
 }
 
 /// 更新檔的暫存目錄。
@@ -290,7 +334,7 @@ async fn run<F: Fn() + Send>(
         wake();
         return;
     };
-    let mut pending: Option<(String, PlatformRelease)> = None;
+    let mut pending: Vec<AvailableVersion> = Vec::new();
     while let Some(command) = commands.recv().await {
         match command {
             UpdateCommand::Check => {
@@ -298,19 +342,23 @@ async fn run<F: Fn() + Send>(
                 wake();
                 match check_once(&http, config).await {
                     Ok(CheckOutcome::UpToDate { current }) => {
-                        pending = None;
+                        pending.clear();
                         let _ = tx.send(UpdateEvent::UpToDate { current });
                     }
-                    Ok(CheckOutcome::Available { version, release }) => {
-                        pending = Some((version.clone(), release));
-                        let _ = tx.send(UpdateEvent::Available { version });
+                    Ok(CheckOutcome::Available { versions }) => {
+                        let names = versions
+                            .iter()
+                            .map(|item| item.version.clone())
+                            .collect::<Vec<_>>();
+                        pending = versions;
+                        let _ = tx.send(UpdateEvent::Available { versions: names });
                     }
                     Ok(CheckOutcome::Staged { version }) => {
-                        pending = None;
+                        pending.clear();
                         let _ = tx.send(UpdateEvent::Staged { version });
                     }
                     Err(reason) => {
-                        pending = None;
+                        pending.clear();
                         log::warn!("檢查更新失敗：{reason}");
                         let _ = tx.send(UpdateEvent::Failed {
                             what: "檢查更新",
@@ -320,18 +368,21 @@ async fn run<F: Fn() + Send>(
                 }
                 wake();
             }
-            UpdateCommand::Download => {
-                let Some((version, release)) = pending.take() else {
+            UpdateCommand::Download { version } => {
+                let Some(entry) = pending.iter().find(|item| item.version == version).cloned()
+                else {
                     continue;
                 };
                 let _ = tx.send(UpdateEvent::Downloading {
-                    version: version.clone(),
+                    version: entry.version.clone(),
                 });
                 wake();
-                match download_once(&download, config, &version, &release).await {
+                match download_once(&download, config, &entry.version, &entry.release).await {
                     Ok(()) => {
-                        log::info!("更新 {version} 已下載並驗簽完成，下次啟動時套用");
-                        let _ = tx.send(UpdateEvent::Staged { version });
+                        log::info!("更新 {} 已下載並驗簽完成，下次啟動時套用", entry.version);
+                        let _ = tx.send(UpdateEvent::Staged {
+                            version: entry.version,
+                        });
                     }
                     Err(reason) => {
                         log::warn!("下載更新失敗：{reason}");
@@ -351,19 +402,40 @@ async fn run<F: Fn() + Send>(
 enum CheckOutcome {
     /// 已經是最新版。
     UpToDate { current: String },
-    /// 有新版本可以下載。
-    Available {
-        version: String,
-        release: PlatformRelease,
-    },
-    /// 這個版本先前已經下載好了，等重新啟動。
+    /// 有比目前新的版本可以下載（新到舊排序，第一筆是最新版）。
+    Available { versions: Vec<AvailableVersion> },
+    /// 最新版先前已經下載好了，等重新啟動。
     Staged { version: String },
 }
 
-/// 只抓更新清單比對版本，不下載任何檔案。
-async fn check_once(http: &reqwest::Client, config: &UpdateConfig) -> Result<CheckOutcome, String> {
+/// GitHub Releases API 的單筆 release（只取需要的欄位）。
+#[derive(Debug, Clone, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+/// GitHub Releases API 的單筆資產。
+#[derive(Debug, Clone, Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn user_agent() -> String {
+    format!("TREM-Go/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// 抓一份 `latest.json`。
+async fn fetch_manifest(http: &reqwest::Client, url: &str) -> Result<Manifest, String> {
     let text = http
-        .get(&config.endpoint)
+        .get(url)
+        .header(reqwest::header::USER_AGENT, user_agent())
         .send()
         .await
         .map_err(|error| error.to_string())?
@@ -372,29 +444,106 @@ async fn check_once(http: &reqwest::Client, config: &UpdateConfig) -> Result<Che
         .text()
         .await
         .map_err(|error| error.to_string())?;
-    let manifest: Manifest = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    if !is_newer(&manifest.version, &current) {
-        return Ok(CheckOutcome::UpToDate { current });
+    serde_json::from_str(&text).map_err(|error| error.to_string())
+}
+
+/// 透過 GitHub Releases API 列出比目前版本新的版本（新到舊排序）。
+///
+/// 每個 release 都附了一份 `latest.json`（含該版本的簽章與下載網址），
+/// 所以逐一讀取即可取得每個可選版本在目前平台的下載資訊。
+async fn list_versions(
+    http: &reqwest::Client,
+    api: &str,
+    key: &str,
+    current: &str,
+) -> Result<Vec<AvailableVersion>, String> {
+    let releases: Vec<GhRelease> = http
+        .get(api)
+        .header(reqwest::header::USER_AGENT, user_agent())
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .error_for_status()
+        .map_err(|error| error.to_string())?
+        .json()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut versions = Vec::new();
+    for release in releases {
+        if release.draft || release.prerelease || !is_newer(&release.tag_name, current) {
+            continue;
+        }
+        let Some(asset) = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == "latest.json")
+        else {
+            continue;
+        };
+        let manifest = match fetch_manifest(http, &asset.browser_download_url).await {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                log::warn!("讀取 {} 的更新清單失敗：{error}", release.tag_name);
+                continue;
+            }
+        };
+        if !is_newer(&manifest.version, current) {
+            continue;
+        }
+        let Some(platform) = manifest.platforms.get(key).cloned() else {
+            continue;
+        };
+        versions.push(AvailableVersion {
+            version: manifest.version,
+            release: platform,
+        });
     }
+    versions.sort_by(|a, b| compare_versions(&b.version, &a.version));
+    versions.dedup_by(|a, b| a.version == b.version);
+    Ok(versions)
+}
+
+/// 檢查有哪些比目前新的版本，不下載任何更新檔。
+async fn check_once(http: &reqwest::Client, config: &UpdateConfig) -> Result<CheckOutcome, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
     let Some(key) = platform_key() else {
         return Err("這個平台沒有對應的更新檔".to_string());
     };
-    let Some(release) = manifest.platforms.get(key).cloned() else {
-        return Err(format!("新版本 {} 沒有這個平台的檔案", manifest.version));
+    let listed = match releases_api_url(&config.endpoint) {
+        Some(api) => list_versions(http, &api, key, &current).await,
+        None => Err("更新清單不是 GitHub Releases，無法列出可選版本".to_string()),
+    };
+    let versions = match listed {
+        Ok(versions) => versions,
+        Err(error) => {
+            // 列版本失敗（例如 API 限流）時，至少還是能檢查最新版。
+            log::warn!("列出可用版本失敗，改為只檢查最新版：{error}");
+            let manifest = fetch_manifest(http, &config.endpoint).await?;
+            if !is_newer(&manifest.version, &current) {
+                return Ok(CheckOutcome::UpToDate { current });
+            }
+            let Some(release) = manifest.platforms.get(key).cloned() else {
+                return Err(format!("新版本 {} 沒有這個平台的檔案", manifest.version));
+            };
+            vec![AvailableVersion {
+                version: manifest.version,
+                release,
+            }]
+        }
+    };
+    let Some(latest) = versions.first() else {
+        return Ok(CheckOutcome::UpToDate { current });
     };
     if config.pubkey.trim().is_empty() {
         return Err("沒有設定更新用的公鑰，無法驗證更新檔".to_string());
     }
-    if staged_version().as_deref() == Some(manifest.version.as_str()) {
+    if staged_version().as_deref() == Some(latest.version.as_str()) {
         return Ok(CheckOutcome::Staged {
-            version: manifest.version,
+            version: latest.version.clone(),
         });
     }
-    Ok(CheckOutcome::Available {
-        version: manifest.version,
-        release,
-    })
+    Ok(CheckOutcome::Available { versions })
 }
 
 /// 下載、驗簽並暫存更新檔；失敗時不留下半套檔案。
@@ -546,10 +695,75 @@ mod tests {
         assert!(is_newer("0.10.0", "0.9.9"));
         assert!(is_newer("1.0.0", "0.1.0"));
         assert!(is_newer("0.2.0-beta.1", "0.1.0"));
+        assert!(is_newer("v0.2.0", "0.1.0"));
+        assert!(is_newer("0.2.0", "v0.1.0"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
         assert!(!is_newer("0.1.0-beta.1", "0.1.0"));
         assert!(!is_newer("不是版本", "0.1.0"));
+    }
+
+    #[test]
+    fn derives_releases_api_url() {
+        assert_eq!(
+            releases_api_url(
+                "https://github.com/walbcglgh/TREM-Go/releases/latest/download/latest.json"
+            )
+            .as_deref(),
+            Some("https://api.github.com/repos/walbcglgh/TREM-Go/releases?per_page=20")
+        );
+        assert!(releases_api_url("https://example.com/latest.json").is_none());
+        assert!(releases_api_url("https://github.com/owner/repo").is_none());
+    }
+
+    #[test]
+    fn parses_release_list() {
+        let raw = r#"[
+            {
+                "tag_name": "v0.1.14",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "latest.json", "browser_download_url": "https://example.com/latest.json"},
+                    {"name": "TREM-Go-windows-x86_64.zip", "browser_download_url": "https://example.com/app.zip"}
+                ]
+            }
+        ]"#;
+        let releases: Vec<GhRelease> = serde_json::from_str(raw).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag_name, "v0.1.14");
+        assert_eq!(releases[0].assets[0].name, "latest.json");
+    }
+
+    #[test]
+    fn sorts_versions_newest_first() {
+        let mut versions = vec![
+            AvailableVersion {
+                version: "0.1.13".to_string(),
+                release: PlatformRelease {
+                    signature: String::new(),
+                    url: String::new(),
+                },
+            },
+            AvailableVersion {
+                version: "0.1.14".to_string(),
+                release: PlatformRelease {
+                    signature: String::new(),
+                    url: String::new(),
+                },
+            },
+            AvailableVersion {
+                version: "0.1.9".to_string(),
+                release: PlatformRelease {
+                    signature: String::new(),
+                    url: String::new(),
+                },
+            },
+        ];
+        versions.sort_by(|a, b| compare_versions(&b.version, &a.version));
+        versions.dedup_by(|a, b| a.version == b.version);
+        let names: Vec<&str> = versions.iter().map(|item| item.version.as_str()).collect();
+        assert_eq!(names, ["0.1.14", "0.1.13", "0.1.9"]);
     }
 
     #[test]
