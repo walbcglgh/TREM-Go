@@ -2445,6 +2445,8 @@ impl TremGo {
                 if self.settings.station_picker_open {
                     // 選單開著時 Esc 只關選單。
                     self.settings.station_picker_open = false;
+                } else if egui::Popup::is_any_open(&vctx) {
+                    // 下拉選單開著時 Esc 只關下拉選單（選單自身會處理 Esc）。
                 } else {
                     close = true;
                     vctx.send_viewport_cmd(ViewportCommand::Close);
@@ -2500,7 +2502,7 @@ impl TremGo {
             }
         }
 
-        // 右側：頁首（標題與關閉鈕）＋可捲動內容。
+        // 右側：頁首（標題）＋可捲動內容（關閉交給原生視窗標題列按鈕或 Esc）。
         let mut main_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(main)
@@ -2518,40 +2520,6 @@ impl TremGo {
             theme::bold(22.0),
             SET_TEXT,
         );
-        let close_rect = Rect::from_center_size(
-            pos2(header.max.x - 20.0 - 15.0, header.center().y),
-            Vec2::splat(30.0),
-        );
-        let close_resp = main_ui.interact(
-            close_rect,
-            egui::Id::unique("settings-close"),
-            Sense::click(),
-        );
-        if close_resp.hovered() {
-            main_ui.painter().rect_filled(
-                close_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
-            );
-        }
-        paint_close_icon(
-            main_ui.painter(),
-            close_rect.center(),
-            11.0,
-            if close_resp.hovered() {
-                SET_TEXT
-            } else {
-                SET_MUTED
-            },
-        );
-        if close_resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            self.settings.open = false;
-            self.settings.station_picker_open = false;
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
 
         let content_rect = Rect::from_min_max(pos2(main.min.x, main.min.y + header_h), main.max);
         let mut content = main_ui.new_child(
@@ -3242,15 +3210,10 @@ impl TremGo {
         let connection = self.connection.clone();
         let version = env!("CARGO_PKG_VERSION");
         let platform = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
-        let mut open_update = false;
-        let mut copy_info = false;
         let mut open_github = false;
 
         settings_group(ui, "版本", None, |ui| {
             settings_row_split(ui, false, "目前版本", None, |ui| {
-                if setting_button(ui, "檢查更新", false).clicked() {
-                    open_update = true;
-                }
                 ui.label(
                     RichText::new(format!("v{version}"))
                         .font(theme::body(13.5))
@@ -3264,17 +3227,6 @@ impl TremGo {
                         .color(SET_MUTED),
                 );
             });
-            settings_row_split(
-                ui,
-                true,
-                "版本資訊",
-                Some("回報問題時附上版本與系統"),
-                |ui| {
-                    if setting_button(ui, "複製", false).clicked() {
-                        copy_info = true;
-                    }
-                },
-            );
             settings_row_split(
                 ui,
                 true,
@@ -3364,16 +3316,6 @@ impl TremGo {
             );
         });
 
-        if open_update {
-            self.settings.tab = SettingsTab::Update;
-            self.update_state = UpdateState::Checking;
-            self.updater.check();
-        }
-        if copy_info {
-            ui.ctx()
-                .copy_text(format!("TREM-Go v{version}\n{platform}"));
-            self.settings.toast = Some(("已複製版本資訊".to_string(), clock::now_millis()));
-        }
         if open_github {
             ui.ctx().open_url(egui::OpenUrl::new_tab(
                 "https://github.com/walbcglgh/TREM-Go".to_string(),
@@ -4468,25 +4410,6 @@ fn paint_chevron(
     painter.add(egui::Shape::line(points.to_vec(), stroke));
 }
 
-fn paint_close_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.5;
-    let stroke = Stroke::new(1.8, color);
-    painter.line_segment(
-        [
-            pos2(center.x - r, center.y - r),
-            pos2(center.x + r, center.y + r),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(center.x - r, center.y + r),
-            pos2(center.x + r, center.y - r),
-        ],
-        stroke,
-    );
-}
-
 fn paint_home_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.8, color);
     let top = pos2(center.x, center.y - 9.0);
@@ -4807,51 +4730,110 @@ fn idle_map_label(value: IdleMap) -> &'static str {
     }
 }
 
-/// 「無地震時顯示」下拉選單。
+/// 「無地震時顯示」下拉選單 —— 外觀、高度（34px）與箭頭對齊上面的「測站」欄位。
 fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
     let mut changed = false;
-    ui.scope(|ui| {
-        let visuals = ui.visuals_mut();
-        let border = Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f);
-        let border_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a);
-        visuals.widgets.inactive.bg_fill = SET_BG;
-        visuals.widgets.inactive.weak_bg_fill = SET_BG;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, SET_TEXT);
-        for widget in [
-            &mut visuals.widgets.hovered,
-            &mut visuals.widgets.active,
-            &mut visuals.widgets.open,
-        ] {
-            widget.bg_fill = SET_BG;
-            widget.weak_bg_fill = SET_BG;
-            widget.bg_stroke = Stroke::new(1.0, border_hover);
-            widget.corner_radius = CornerRadius::same(8);
-            widget.fg_stroke = Stroke::new(1.0, SET_TEXT);
-        }
-        egui::ComboBox::from_id_salt("settings-idle-map")
-            .selected_text(
-                RichText::new(idle_map_label(*value))
-                    .font(theme::body(13.5))
-                    .color(SET_TEXT),
-            )
-            .width(190.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_value(value, IdleMap::Report, "地震報告")
-                    .changed()
-                {
-                    changed = true;
+    let popup_id = egui::Id::unique("settings-idle-map-popup");
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+
+    let width = 216.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let fill = if is_open {
+        Color32::from_rgb(0x26, 0x26, 0x2a)
+    } else {
+        SET_BG
+    };
+    let stroke_color = if is_open || response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let font = theme::body(13.5);
+    let shown = truncate_to_width(painter, idle_map_label(*value), &font, width - 42.0);
+    painter.text(
+        pos2(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        font,
+        SET_TEXT,
+    );
+    paint_chevron(
+        painter,
+        pos2(rect.max.x - 16.0, rect.center().y),
+        9.0,
+        if is_open {
+            ChevronDir::Up
+        } else {
+            ChevronDir::Down
+        },
+        SET_MUTED,
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let frame = egui::Frame::popup(ui.style())
+        .fill(Color32::from_rgb(0x24, 0x24, 0x27))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x22),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(4, 6));
+    egui::Popup::menu(&response)
+        .id(popup_id)
+        .width(width)
+        .gap(4.0)
+        .frame(frame)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            for (opt, label) in [
+                (IdleMap::Report, "地震報告"),
+                (IdleMap::Rts, "即時測站（RTS）"),
+            ] {
+                let selected = *value == opt;
+                let row_w = ui.available_width().max(width - 10.0);
+                let (row, mut resp) =
+                    ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
+                if selected || resp.hovered() {
+                    let bg = if selected {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e)
+                    };
+                    ui.painter().rect_filled(
+                        row.shrink2(Vec2::new(0.0, 1.0)),
+                        CornerRadius::same(6),
+                        bg,
+                    );
                 }
-                if ui
-                    .selectable_value(value, IdleMap::Rts, "即時測站（RTS）")
-                    .changed()
-                {
-                    changed = true;
+                ui.painter().text(
+                    pos2(row.min.x + 10.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    if selected {
+                        theme::bold(13.5)
+                    } else {
+                        theme::body(13.5)
+                    },
+                    SET_TEXT,
+                );
+                if resp.clicked() {
+                    if *value != opt {
+                        *value = opt;
+                        changed = true;
+                    }
+                    resp.set_close();
                 }
-            });
-    });
+                let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+        });
     changed
 }
 

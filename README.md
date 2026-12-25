@@ -17,7 +17,7 @@
 </p>
 
 > [!NOTE]
-> 目前版本 **v0.1.11**，仍在早期開發階段，功能與設定可能變動。
+> 目前版本 **v0.1.12**，仍在早期開發階段，功能與設定可能變動。
 
 ## 為什麼是 TREM-Go
 
@@ -221,8 +221,6 @@ Windows 另以 Inno Setup（[`packaging/windows/trem-go.iss`](packaging/windows/
 |---|---|---|
 | 介面設計、震度色票、音效、地圖邊界資料 | [TREM-Tauri](https://github.com/ExpTechTW/TREM-Tauri) | AGPL-3.0 |
 | 預警與 RTS 測站音效（含緊急地震速報、震度速報） | [TREM-Lite](https://github.com/ExpTechTW/TREM-Lite) | AGPL-3.0 |
-| 震度預估模型（TDN-IntensityGMM） | [TDN-IntensityGMM-TW](https://huggingface.co/walbcglgh/TDN-IntensityGMM-TW) | Apache-2.0 |
-| 震度分類模型（TDN-IntensityCLF） | [TDN-IntensityGMM-TW](https://huggingface.co/walbcglgh/TDN-IntensityGMM-TW) | Apache-2.0 |
 
 ## 目前限制
 
