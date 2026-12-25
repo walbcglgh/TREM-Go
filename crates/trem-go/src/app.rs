@@ -2946,6 +2946,8 @@ impl TremGo {
             }
         }
 
+        let mut idle_changed = false;
+        let mut auto_changed = false;
         settings_group(ui, "地圖", None, |ui| {
             settings_row_split(
                 ui,
@@ -4770,7 +4772,7 @@ fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.8, color);
     // 8 齒星形外框 + 中心孔，全部用線段與圓描邊。
     let mut points = Vec::with_capacity(33);
-    for i in 0..32 {
+    for i in 0usize..32 {
         let angle = std::f32::consts::TAU * i as f32 / 32.0;
         let radius = if (i / 2).is_multiple_of(2) { 9.0 } else { 6.5 };
         points.push(pos2(
