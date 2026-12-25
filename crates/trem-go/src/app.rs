@@ -40,20 +40,14 @@ const EDGE: f32 = 14.0;
 const STATION_RADIUS: f32 = 4.5;
 /// EEW 資訊卡標題內層的高度（震度方塊 72 + 間距 4 + 頁尾 16 + 上下留白 16）。
 const EEW_BODY_HEIGHT: f32 = 108.0;
-/// 地震報告右側抽屜展開時的寬度。
-const REPORT_DRAWER_WIDTH: f32 = 272.0;
-/// 地震報告抽屜收合時右緣把手的寬度。
-const REPORT_HANDLE_WIDTH: f32 = 28.0;
-/// 「即時地動資料」卡的固定寬度。
-const STATION_CARD_WIDTH: f32 = 236.0;
-/// 「即時地動資料」卡距視窗頂端的距離（避開左上兩顆圓形按鈕）。
-const STATION_CARD_TOP: f32 = 116.0;
-/// 自動對焦最短間隔（毫秒）—— 對齊 TREM-Lite `FOCUS_GAP_MS`。
-const FOCUS_GAP_MS: u64 = 800;
+/// 右側島狀欄（報告與即時地動資料）的寬度，與左側 EEW 卡相同寬度並排。
+const REPORT_DRAWER_WIDTH: f32 = SIDE_WIDTH;
+/// 報告收合時的小箭頭按鈕邊長。
+const REPORT_TOGGLE_SIZE: f32 = 32.0;
+/// 「即時地動資料」島卡的高度。
+const STATION_CARD_H: f32 = 114.0;
 /// 自動對焦的最大縮放（避免小震剛發生時放大過頭）。
-const FOCUS_MAX_ZOOM: f32 = 380.0;
-/// 自動對焦波前圓時，最小涵蓋半徑（公里）。
-const FOCUS_MIN_RADIUS_KM: f64 = 70.0;
+const FOCUS_MAX_ZOOM: f32 = 360.0;
 /// RTS 觸發後讓閒置報告讓位的毫秒數（TREM-Lite `15000`）。
 const RTS_REPORT_HOLD_MS: u64 = 15_000;
 
@@ -242,10 +236,12 @@ impl UpdateState {
 /// 自動對焦的目標類別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FocusMode {
-    /// 進行中的事件（震度速報、EEW 波前或 RTS 觸發）—— 定時追蹤。
+    /// 進行中的事件（震度速報、EEW 或 RTS 觸發測站）—— 觸發集合改變時對焦一次。
     Event,
-    /// 閒置時的報告（`Report` 內為報告編號）—— 只在新報告或事件剛結束時對焦一次。
-    Report(String),
+    /// 閒置時的報告 —— 只在新報告出現時對焦一次。
+    Report,
+    /// 沒有事件也沒有報告可顯示 —— 事件結束後回臺灣全圖。
+    Taiwan,
 }
 
 /// 級聯測站選單裡的一個鄉鎮。
@@ -271,9 +267,8 @@ struct SettingsUi {
     /// 選單目前展開的縣市與鄉鎮代碼。
     picker_city: Option<String>,
     picker_town: Option<u32>,
-    /// 選單觸發按鈕與浮動選單的最後一幀範圍（用來判斷點選外部關閉）。
-    picker_button_rect: Option<Rect>,
-    picker_rect: Option<Rect>,
+    /// 剛打開選單時把目前選項捲進可視範圍一次（之後不再強制捲動）。
+    picker_scroll_once: bool,
     /// 「還原預設」是否正在二次確認。
     confirm_reset: bool,
     /// 右下角短暫提示（訊息, 建立時間毫秒）—— 對應 TREM-Lite `settings-toast`。
@@ -379,8 +374,8 @@ pub struct TremGo {
     focus_locked: bool,
     /// 自動對焦要平滑移動到的（中心平面座標, 縮放）。
     focus_target: Option<(Vec2, f32)>,
-    /// 上次重新計算自動對焦範圍的時間（重播時鐘或本機時間，毫秒）。
-    last_focus_ms: u64,
+    /// 上次聚焦的事件來源 key（預警 id 與觸發測站集合）—— 只在集合改變時重新對焦。
+    focus_event_key: String,
     /// 目前自動對焦是否鎖在事件上（事件結束後用它決定要不要回臺灣全圖）。
     focusing_event: bool,
     /// 最近一次 RTS 觸發的時間（毫秒），用來判斷閒置報告該不該讓位。
@@ -473,7 +468,7 @@ impl TremGo {
             settings: SettingsUi::default(),
             focus_locked: false,
             focus_target: None,
-            last_focus_ms: 0,
+            focus_event_key: String::new(),
             focusing_event: false,
             last_rts_alert_ms: 0,
             rts_was_alert: false,
@@ -484,24 +479,19 @@ impl TremGo {
         })
     }
 
-    /// 右側資訊卡右緣距視窗右緣的距離（讓出報告抽屜把手或整個抽屜）。
+    /// 右側島狀欄（報告、即時地動資料與事件卡）佔據的右緣寬度。
     fn right_side_margin(&self) -> f32 {
-        let drawer = if self.reports_expanded {
-            REPORT_HANDLE_WIDTH + REPORT_DRAWER_WIDTH
-        } else {
-            REPORT_HANDLE_WIDTH
-        };
-        drawer + 8.0
+        REPORT_DRAWER_WIDTH + EDGE + 10.0
     }
 
-    /// 地圖上不被右側資訊欄與報告抽屜擋住的可視範圍。
+    /// 地圖上不被右側資訊欄擋住的可視範圍。
     fn map_visible_rect(&self) -> Rect {
-        let reserve = self.right_side_margin() + SIDE_WIDTH + EDGE;
+        let reserve = self.right_side_margin();
         Rect::from_min_max(
-            self.map_rect.min,
-            Pos2::new(
-                (self.map_rect.max.x - reserve).max(self.map_rect.min.x + 1.0),
-                self.map_rect.max.y,
+            pos2(self.map_rect.min.x + 12.0, self.map_rect.min.y + 12.0),
+            pos2(
+                (self.map_rect.max.x - reserve - 8.0).max(self.map_rect.min.x + 120.0),
+                (self.map_rect.max.y - 24.0).max(self.map_rect.min.y + 120.0),
             ),
         )
     }
@@ -516,7 +506,14 @@ impl TremGo {
 
     /// 計算臺灣全圖的平滑對焦目標（不直接改 `self.view`）。
     fn taiwan_target(&self) -> Option<(Vec2, f32)> {
-        self.fit_target(Self::taiwan_bounds(), 24.0)
+        self.fit_target(Self::taiwan_bounds(), 32.0)
+    }
+
+    /// 目前閒置報告的自動對焦 key（含明細是否已載入，讓明細到了只補對焦一次）。
+    fn idle_report_focus_key(&self) -> Option<String> {
+        let row = self.idle_report_item()?;
+        let loaded = self.report_details.contains_key(&row.id);
+        Some(format!("{}:{loaded}", row.id))
     }
 
     /// 讓臺灣本島塞進畫面，並解除手動鎖定、恢復自動對焦。
@@ -524,21 +521,22 @@ impl TremGo {
         self.focus_locked = false;
         self.focus_target = None;
         self.focusing_event = false;
-        self.last_focus_ms = self.now_ms();
-        // 記住目前閒置報告，避免按了小房子後又被同一份報告拉回。
-        self.focused_report = self.idle_report_item().map(|row| row.id.clone());
-        if self.map_rect.width() <= 0.0 || self.map_rect.height() <= 0.0 {
-            return;
+        self.focus_event_key.clear();
+        self.focused_report = self.idle_report_focus_key();
+        if self.map_rect.width() > 0.0 && self.map_rect.height() > 0.0 {
+            self.view.fit(
+                Self::taiwan_bounds(),
+                self.map_rect,
+                self.map_visible_rect(),
+                20.0,
+            );
         }
-        let visible = self.map_visible_rect();
-        self.view
-            .fit(Self::taiwan_bounds(), self.map_rect, visible, 16.0);
     }
 
-    /// 依目前事件計算自動對焦範圍。
+    /// 依目前事件計算自動對焦範圍（對齊 TREM-Lite `focus.ts` 的點集合，不追著波前圓縮放）。
     ///
-    /// 優先順序：震度速報 → EEW（震央加 P/S 波前圓）與觸發測站合併 → 閒置報告。
-    fn auto_focus_bounds(&self) -> Option<(Rect, FocusMode)> {
+    /// 優先順序：震度速報鄉鎮點 → EEW 震央與 RTS 觸發測站點 → 閒置報告震央與鄉鎮點 → 臺灣全圖。
+    fn auto_focus_plan(&self) -> (Rect, String, FocusMode) {
         if let Some(shake) = &self.shake {
             let mut bounds: Option<Rect> = None;
             for town in &self.towns {
@@ -551,31 +549,19 @@ impl TremGo {
                 }
             }
             if let Some(bounds) = bounds {
-                return Some((expand_bounds(bounds, 0.2), FocusMode::Event));
+                return (
+                    expand_bounds(bounds, 0.12),
+                    format!("shake:{}:{}", shake.id, shake.serial),
+                    FocusMode::Event,
+                );
             }
         }
 
-        let now = self.now_ms();
-        let mut bounds: Option<Rect> = None;
-        let mut extend = |point: Vec2| {
-            let point = point.to_pos2();
-            bounds = Some(match bounds {
-                Some(rect) => rect.union(Rect::from_min_max(point, point)),
-                None => Rect::from_min_max(point, point),
-            });
-        };
-
-        let mut has_event = false;
+        let mut points: Vec<Vec2> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
         for eew in self.board.active() {
-            has_event = true;
-            extend(project(eew.lon, eew.lat));
-            let wave = self.travel.ps_wave_dist(eew.depth, eew.origin_ms, now);
-            let radius = wave.p.max(wave.s).max(FOCUS_MIN_RADIUS_KM);
-            for step in 0..8 {
-                let bearing = std::f64::consts::TAU * step as f64 / 8.0;
-                let (lat, lon) = wavefront::destination(eew.lat, eew.lon, radius, bearing);
-                extend(project(lon, lat));
-            }
+            points.push(project(eew.lon, eew.lat));
+            keys.push(format!("eew:{}", eew.id));
         }
         for station in &self.stations {
             if self
@@ -583,15 +569,25 @@ impl TremGo {
                 .get(&station.id)
                 .is_some_and(RtsStationRaw::is_alert)
             {
-                has_event = true;
-                extend(station.plane);
+                points.push(station.plane);
+                keys.push(station.id.clone());
             }
         }
-        if has_event {
-            return bounds.map(|rect| (expand_bounds(rect, 0.16), FocusMode::Event));
+        if !points.is_empty() {
+            let first = points[0].to_pos2();
+            let mut bounds = Rect::from_min_max(first, first);
+            for point in &points {
+                bounds = bounds.union(Rect::from_min_max(point.to_pos2(), point.to_pos2()));
+            }
+            keys.sort();
+            return (
+                expand_bounds(bounds, 0.12),
+                format!("ev:{}", keys.join(",")),
+                FocusMode::Event,
+            );
         }
 
-        self.report_marker().map(|(lat, lon, detail)| {
+        if let Some((lat, lon, detail)) = self.report_marker() {
             let point = project(lon, lat).to_pos2();
             let mut rect = Rect::from_min_max(point, point);
             if let Some(detail) = detail {
@@ -604,12 +600,15 @@ impl TremGo {
                     }
                 }
             }
-            let id = self
-                .idle_report_item()
-                .map(|row| row.id.clone())
-                .unwrap_or_default();
-            (expand_bounds(rect, 0.25), FocusMode::Report(id))
-        })
+            let key = self.idle_report_focus_key().unwrap_or_default();
+            return (expand_bounds(rect, 0.15), key, FocusMode::Report);
+        }
+
+        (
+            Self::taiwan_bounds(),
+            "taiwan".to_string(),
+            FocusMode::Taiwan,
+        )
     }
 
     /// 計算把 `bounds` 放進可視範圍後的中心與縮放（不直接改 `self.view`）。
@@ -621,15 +620,15 @@ impl TremGo {
         let area_w = (visible.width() - margin * 2.0).max(1.0);
         let area_h = (visible.height() - margin * 2.0).max(1.0);
         let size = bounds.size();
-        let zoom = (area_w / size.x.max(0.05))
-            .min(area_h / size.y.max(0.05))
+        let zoom = (area_w / size.x.max(0.2))
+            .min(area_h / size.y.max(0.2))
             .clamp(MIN_ZOOM, FOCUS_MAX_ZOOM);
         let offset = visible.center() - self.map_rect.center();
         let center = bounds.center().to_vec2() - offset / zoom;
         Some((center, zoom))
     }
 
-    /// 每幀推進自動對焦：事件進行中跟著 P/S 波擴散平滑移動，結束後平滑回臺灣或閒置報告。
+    /// 只在事件集合或新報告改變時更新目標，再平滑移動過去 —— 平時不跟手搶視角。
     fn update_auto_focus(&mut self, ctx: &egui::Context) {
         if self.initial_hidden_pending {
             self.initial_hidden_pending = false;
@@ -638,43 +637,49 @@ impl TremGo {
         }
         if !self.config.behavior.focus_map_when_eew || self.focus_locked {
             self.focus_target = None;
-            if !self.config.behavior.focus_map_when_eew {
-                self.focusing_event = false;
-            }
+            self.focus_event_key.clear();
+            self.focusing_event = false;
             return;
         }
-        let now = self.now_ms();
-        let due = self.last_focus_ms == 0 || now.saturating_sub(self.last_focus_ms) >= FOCUS_GAP_MS;
-        if due {
-            self.last_focus_ms = now;
-            match self.auto_focus_bounds() {
-                Some((bounds, FocusMode::Event)) => {
-                    self.focusing_event = true;
-                    self.focus_target = self.fit_target(bounds, 40.0);
+
+        let (bounds, key, mode) = self.auto_focus_plan();
+        match mode {
+            FocusMode::Event => {
+                self.focusing_event = true;
+                self.focused_report = None;
+                if key != self.focus_event_key {
+                    self.focus_event_key = key;
+                    self.focus_target = self.fit_target(bounds, 64.0);
                 }
-                Some((bounds, FocusMode::Report(id))) => {
-                    let new_report = self.focused_report.as_deref() != Some(id.as_str());
-                    let should_fit = self.focusing_event || new_report;
+            }
+            FocusMode::Report => {
+                let came_from_event = self.focusing_event;
+                self.focusing_event = false;
+                self.focus_event_key.clear();
+                if came_from_event {
+                    // 事件結束先回臺灣全圖，不要馬上跳到某筆報告。
+                    self.focused_report = Some(key);
+                    self.focus_target = self.taiwan_target();
+                } else if self.focused_report.as_deref() != Some(key.as_str()) {
+                    self.focused_report = Some(key);
+                    self.focus_target = self.fit_target(bounds, 64.0);
+                }
+            }
+            FocusMode::Taiwan => {
+                self.focus_event_key.clear();
+                if self.focusing_event {
                     self.focusing_event = false;
-                    self.focused_report = Some(id);
-                    if should_fit {
-                        self.focus_target = self.fit_target(bounds, 40.0);
-                    }
-                }
-                None => {
-                    if self.focusing_event {
-                        self.focusing_event = false;
-                        self.focus_target = self.taiwan_target();
-                    }
+                    self.focus_target = self.taiwan_target();
                 }
             }
         }
+
         if let Some((target_center, target_zoom)) = self.focus_target {
             let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.1);
-            let factor = 1.0 - (-dt * 5.0_f32).exp();
+            let factor = 1.0 - (-dt * 7.0_f32).exp();
             self.view.center += (target_center - self.view.center) * factor;
             self.view.zoom *= (target_zoom / self.view.zoom).powf(factor);
-            let near = (self.view.center - target_center).length() < 0.0005
+            let near = (self.view.center - target_center).length() < 0.0008
                 && (self.view.zoom / target_zoom - 1.0).abs() < 0.002;
             if near {
                 self.view.center = target_center;
@@ -784,7 +789,7 @@ impl TremGo {
         if fresh {
             // TREM-Lite IntensityRelease 與 IntensityUpdate 都播 INTENSITY。
             self.play_clip(Clip::Intensity);
-            self.last_focus_ms = 0;
+            self.focus_event_key.clear();
         }
         if first_of_id && self.replay.is_none() && self.config.behavior.focus_window_when_shake {
             self.bring_window_forward(true);
@@ -802,7 +807,8 @@ impl TremGo {
         self.connection = Connection::Connecting;
         self.last_rts_alert_ms = 0;
         self.rts_was_alert = false;
-        self.last_focus_ms = 0;
+        self.focus_event_key.clear();
+        self.focus_target = None;
         self.revision += 1;
     }
 
@@ -970,7 +976,7 @@ impl TremGo {
         self.feed.fetch_report(id.to_string());
     }
 
-    /// 使用者按「定位」：把地圖移到指定報告並暫停自動對焦（按小房子恢復）。
+    /// 使用者按「看震央」：把地圖移到指定報告並暫停自動對焦（按小房子恢復）。
     fn focus_on_report(&mut self, id: &str) {
         self.selected_report = Some(id.to_string());
         self.request_report_detail(id);
@@ -996,6 +1002,7 @@ impl TremGo {
         }
         self.focus_locked = true;
         self.focus_target = None;
+        self.focus_event_key.clear();
     }
 
     /// 目前佔據地圖的報告清單列（TREM-Lite `showReportPoint` 的顯示條件）。
@@ -1049,10 +1056,10 @@ impl TremGo {
                 if alert {
                     self.last_rts_alert_ms = self.now_ms();
                     if !self.rts_was_alert {
-                        self.last_focus_ms = 0;
+                        self.focus_event_key.clear();
                     }
                 } else if self.rts_was_alert {
-                    self.last_focus_ms = 0;
+                    self.focus_event_key.clear();
                 }
                 self.rts_was_alert = alert;
                 self.reading = frame.stations;
@@ -1096,7 +1103,7 @@ impl TremGo {
                     self.report_details.insert(report.id.clone(), report);
                     if is_new {
                         self.play_clip(Clip::Report);
-                        self.last_focus_ms = 0;
+                        self.focused_report = None;
                         if self.replay.is_none() && self.config.behavior.focus_window_when_report {
                             self.bring_window_forward(false);
                         }
@@ -1142,8 +1149,8 @@ impl TremGo {
                     if self.config.behavior.focus_window_when_eew && !replaying {
                         self.bring_window_forward(true);
                     }
-                    // 新預警立即重新計算波前範圍（尊重手動鎖定）。
-                    self.last_focus_ms = 0;
+                    // 新預警立即重新計算對焦範圍（尊重手動鎖定）。
+                    self.focus_event_key.clear();
                     if self.config.behavior.always_on_top_when_eew && !replaying {
                         self.ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                             WindowLevel::AlwaysOnTop,
@@ -1179,11 +1186,11 @@ impl TremGo {
                         if self.config.behavior.focus_window_when_eew && !replaying {
                             self.bring_window_forward(true);
                         }
-                        self.last_focus_ms = 0;
+                        self.focus_event_key.clear();
                     }
                 }
                 Signal::End => {
-                    self.last_focus_ms = 0;
+                    self.focus_event_key.clear();
                     if self.board.active().is_empty() {
                         self.clf_probs = None;
                         if !replaying {
@@ -1291,8 +1298,8 @@ impl TremGo {
         self.map
             .paint(&painter, self.view, rect, self.revision, &style);
 
-        self.paint_waves(&painter, rect);
         self.paint_boxes(&painter, rect);
+        self.paint_waves(&painter, rect);
         self.paint_stations(&painter, rect);
         self.paint_report(&painter, rect);
     }
@@ -1353,8 +1360,8 @@ impl TremGo {
     /// - `rts.eq` 沒有地震 → 畫觸發測站所在偵測框的線框，每 500 毫秒閃一次，
     ///   顏色依框內最高震度；
     /// - `rts.eq` 有地震 → 不畫框，改畫每場地震的 S 波前圓與震央小點。這是
-    ///   測站推估的地震，不是官方預警，所以圓用虛線、並以 1 秒為間隔閃爍
-    ///   （亮 1 秒、暗 1 秒），避免民眾誤會。
+    ///   測站推估的地震，不是官方預警，所以用比官方波前細的黃色實線，
+    ///   並以 1 秒為間隔閃爍（亮 1 秒、暗 1 秒）避免民眾誤會。
     fn paint_boxes(&self, painter: &egui::Painter, rect: Rect) {
         let levels = self.box_levels();
         if levels.is_empty() {
@@ -1406,37 +1413,10 @@ impl TremGo {
             .all(|&[lon, lat]| wave.s > distance_km(eew.lat, eew.lon, lat, lon))
     }
 
-    /// `rts.eq` 的 S 波前圓與震央小點 —— 測站推估的地震，圓用虛線、比 EEW 的圓淡（透明度 0.6）。
+    /// `rts.eq` 的 S 波前圓與震央小點 —— 測站推估的地震，用細黃實線，避免與官方波前混淆。
     fn paint_eq_waves(&self, painter: &egui::Painter, rect: Rect) {
         let now = self.now_ms();
-        let mut levels = vec![0u8; self.rts_eq.len()];
-        for station in &self.stations {
-            let Some(raw) = self.reading.get(&station.id) else {
-                continue;
-            };
-            if !raw.is_alert() {
-                continue;
-            }
-            let level = level_from_float(raw.i);
-            let index = if self.rts_eq.len() == 1 {
-                0
-            } else {
-                let mut best = f64::INFINITY;
-                let mut nearest = 0;
-                for (n, eq) in self.rts_eq.iter().enumerate() {
-                    let km = distance_km(eq[0], eq[1], station.lat, station.lon);
-                    if km < best {
-                        best = km;
-                        nearest = n;
-                    }
-                }
-                nearest
-            };
-            if level > levels[index] {
-                levels[index] = level;
-            }
-        }
-        for (n, eq) in self.rts_eq.iter().enumerate() {
+        for eq in &self.rts_eq {
             if eq[3] == 0.0 {
                 continue;
             }
@@ -1449,25 +1429,37 @@ impl TremGo {
             {
                 continue;
             }
-            let color = theme::box_color(levels[n]);
             let center = self.view.to_screen(project(eq[1], eq[0]), rect);
             if rect.expand(8.0).contains(center) {
                 painter.circle_filled(
                     center,
-                    4.0,
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 153),
+                    3.5,
+                    Color32::from_rgba_unmultiplied(
+                        theme::EEW_WARN.r(),
+                        theme::EEW_WARN.g(),
+                        theme::EEW_WARN.b(),
+                        140,
+                    ),
                 );
             }
             let wave = self
                 .travel
                 .ps_wave_dist(eq[2], (eq[3] * 1_000.0) as u64, now);
-            wavefront::paint_s_ring_dashed(
-                painter, eq[0], eq[1], &wave, self.view, rect, color, 0.6,
+            wavefront::paint_estimated_ring(
+                painter,
+                eq[0],
+                eq[1],
+                &wave,
+                self.view,
+                rect,
+                theme::EEW_WARN,
+                0.78,
+                1.25,
             );
         }
     }
 
-    /// 拖曳平移、滾輪縮放、點選測站；手動操作會鎖定自動對焦直到按小房子或雙擊。
+    /// 拖曳平移、滾輪縮放；手動操作會鎖定自動對焦直到按小房子或雙擊。
     fn handle_map_input(&mut self, ui: &mut Ui, response: &Response, rect: Rect) {
         if response.dragged() && response.drag_delta() != Vec2::ZERO {
             self.view.pan(response.drag_delta());
@@ -1914,60 +1906,265 @@ impl TremGo {
     }
 
     /// 右側浮動面板 —— 放在地震報告抽屜左邊，不與抽屜重疊。
-    fn side_panel(&mut self, ctx: &egui::Context) {
-        let margin = self.right_side_margin();
-        egui::Area::new(egui::Id::unique("side"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-margin, EDGE))
+    /// 右側島狀欄：狀態與事件卡 → 近期地震報告（可收合成單一箭頭鈕）→ 即時地動資料。
+    ///
+    /// 所有卡片都是獨立圓角島卡直接浮在地圖上，中間沒有包一層大底板；報告清單
+    /// 背景透明，卡片之間直接透出地圖。
+    fn right_islands(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let col_w = REPORT_DRAWER_WIDTH;
+        let col_right = screen.max.x - EDGE;
+        let col_left = (col_right - col_w).max(screen.min.x + 4.0);
+        let col_bottom = (screen.max.y - EDGE).max(EDGE + 160.0);
+        let desired = Rect::from_min_max(pos2(col_left, EDGE), pos2(col_right, col_bottom));
+
+        let now = self.now_ms();
+        let replay_start = self.replay.as_ref().map(|replay| replay.clock.start_ms());
+        let replay_id = self
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.report_id.clone());
+        let items: Vec<ReportListItem> = self
+            .reports
+            .iter()
+            .filter(|item| match replay_start {
+                Some(start) => item.time < start || replay_id.as_deref() == Some(item.id.as_str()),
+                None => true,
+            })
+            .take(60)
+            .cloned()
+            .collect();
+
+        let mut toggle = false;
+        let mut action: Option<(String, ReportRowAction)> = None;
+
+        egui::Area::new(egui::Id::unique("right-islands"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(desired.min)
             .show(ctx, |ui| {
-                ui.set_width(SIDE_WIDTH);
-                let now = self.now_ms();
-                ui.vertical(|ui| {
-                    let mut stop_replay = false;
-                    if let Some(replay) = self.replay.as_ref() {
-                        let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
-                        if replay_pill(ui, elapsed, replay.file_total_secs) {
-                            stop_replay = true;
-                        }
+                let (rect, _) = ui.allocate_exact_size(desired.size(), Sense::hover());
+                let mut col = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                col.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+
+                // 1) 狀態與地震事件卡。
+                self.right_event_cards(&mut col);
+
+                // 2) 地震報告：展開時是標題列 + 無底板的浮動卡片清單；收合時只有一顆箭頭鈕。
+                if self.reports_expanded {
+                    let (bar, _) = col.allocate_exact_size(Vec2::new(col_w, 36.0), Sense::hover());
+                    col.painter().rect_filled(
+                        bar,
+                        CornerRadius::same(10),
+                        Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240),
+                    );
+                    col.painter().rect_stroke(
+                        bar,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)),
+                        egui::StrokeKind::Inside,
+                    );
+                    col.painter().text(
+                        pos2(bar.min.x + 12.0, bar.center().y),
+                        Align2::LEFT_CENTER,
+                        "近期地震報告",
+                        theme::bold(14.0),
+                        theme::TEXT,
+                    );
+
+                    let btn_rect = Rect::from_center_size(
+                        pos2(bar.max.x - 21.0, bar.center().y),
+                        Vec2::splat(26.0),
+                    );
+                    let tid = col.make_persistent_id("reports-toggle");
+                    let c_resp = col.interact(btn_rect, tid, Sense::click());
+                    if c_resp.hovered() {
+                        col.painter().rect_filled(
+                            btn_rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 0x14),
+                        );
                     }
-                    if stop_replay {
-                        self.stop_replay();
+                    let arrow_color = if c_resp.hovered() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    };
+                    paint_chevron(
+                        col.painter(),
+                        btn_rect.center(),
+                        12.0,
+                        ChevronDir::Right,
+                        arrow_color,
+                    );
+                    if c_resp.clicked() {
+                        toggle = true;
                     }
-                    let mut restart = false;
-                    if let Some(version) = self.update_state.staged() {
-                        if update_pill(ui, version).clicked() {
-                            restart = true;
-                        }
-                        ui.add_space(6.0);
+                    let _ = c_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("收合地震報告");
+
+                    if items.is_empty() {
+                        let (empty, _) =
+                            col.allocate_exact_size(Vec2::new(col_w - 6.0, 52.0), Sense::hover());
+                        col.painter().rect_filled(
+                            empty,
+                            CornerRadius::same(12),
+                            Color32::from_rgb(0x29, 0x29, 0x29),
+                        );
+                        col.painter().text(
+                            empty.center(),
+                            Align2::CENTER_CENTER,
+                            "載入地震報告中…",
+                            theme::body(13.0),
+                            theme::MUTED,
+                        );
+                    } else {
+                        let max_scroll_h =
+                            (col.available_height() - STATION_CARD_H - 14.0).max(100.0);
+                        col.scope(|ui| {
+                            let mut style = egui::style::ScrollStyle::floating();
+                            style.bar_width = 6.0;
+                            style.floating_width = 4.0;
+                            style.floating_allocated_width = 0.0;
+                            style.dormant_handle_opacity = 0.2;
+                            style.active_handle_opacity = 0.5;
+                            style.interact_handle_opacity = 0.9;
+                            ui.spacing_mut().scroll = style;
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ScrollArea::vertical()
+                                .id_salt("reports-island-scroll")
+                                .max_height(max_scroll_h)
+                                .auto_shrink([false, true])
+                                .animated(true)
+                                .wheel_scroll_multiplier(Vec2::new(1.0, 2.4))
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .show(ui, |ui| {
+                                    ui.set_width(col_w - 6.0);
+                                    for (index, item) in items.iter().enumerate() {
+                                        let replaying =
+                                            replay_id.as_deref() == Some(item.id.as_str());
+                                        let selected = self.selected_report.as_deref()
+                                            == Some(item.id.as_str());
+                                        let featured = index == 0 && self.shake.is_none();
+                                        if let Some(kind) = report_drawer_item(
+                                            ui, item, featured, selected, replaying, now,
+                                        ) {
+                                            action = Some((item.id.clone(), kind));
+                                        }
+                                    }
+                                });
+                        });
                     }
-                    if restart {
-                        update::restart();
+                } else {
+                    let (row, _) = col
+                        .allocate_exact_size(Vec2::new(col_w, REPORT_TOGGLE_SIZE), Sense::hover());
+                    let btn_rect = Rect::from_min_size(
+                        pos2(row.max.x - REPORT_TOGGLE_SIZE, row.min.y),
+                        Vec2::splat(REPORT_TOGGLE_SIZE),
+                    );
+                    let tid = col.make_persistent_id("reports-toggle");
+                    let c_resp = col.interact(btn_rect, tid, Sense::click());
+                    let fill = if c_resp.hovered() {
+                        Color32::from_rgb(0x3a, 0x3a, 0x3e)
+                    } else {
+                        Color32::from_rgb(0x2e, 0x2e, 0x2e)
+                    };
+                    col.painter()
+                        .rect_filled(btn_rect, CornerRadius::same(9), fill);
+                    col.painter().rect_stroke(
+                        btn_rect,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22)),
+                        egui::StrokeKind::Inside,
+                    );
+                    paint_chevron(
+                        col.painter(),
+                        btn_rect.center(),
+                        13.0,
+                        ChevronDir::Left,
+                        theme::TEXT,
+                    );
+                    if c_resp.clicked() {
+                        toggle = true;
                     }
-                    ui.add_space(8.0);
-                    self.eew_card(ui);
-                    // 所在地預估卡放在資訊卡下面，一場預警一張（最多兩張，避免溢出畫面）。
-                    let multiple = self.board.active().len() > 1;
-                    let mut shown = 0;
-                    for (index, eew) in self.board.active().iter().enumerate() {
-                        if shown >= 2 {
-                            break;
-                        }
-                        if let Some(estimate) = self.local_estimate(eew, now) {
-                            ui.add_space(4.0);
-                            wave_timer_card(ui, &estimate, multiple.then_some(index + 1));
-                            shown += 1;
-                        }
-                    }
-                    if !self.board.active().is_empty() && self.clf_probs.is_some() {
-                        ui.add_space(4.0);
-                        self.clf_card(ui);
-                    }
-                    // 有預警時先讓位給資訊卡；震度速報卡在沒有預警時顯示。
-                    if self.board.active().is_empty() && self.shake.is_some() {
-                        ui.add_space(10.0);
-                        self.shake_card(ui);
-                    }
-                });
+                    let _ = c_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("展開地震報告");
+                }
+
+                // 3) 即時地動資料島 —— 固定顯示「我的測站」。
+                self.paint_station_island(&mut col, col_w);
             });
+
+        if toggle {
+            self.reports_expanded = !self.reports_expanded;
+        }
+        if let Some((id, kind)) = action {
+            match kind {
+                ReportRowAction::OpenDetail => {
+                    self.selected_report = Some(id.clone());
+                    self.report_window = Some(id.clone());
+                    self.request_report_detail(&id);
+                }
+                ReportRowAction::Locate => self.focus_on_report(&id),
+                ReportRowAction::Replay => self.toggle_replay(&id),
+                ReportRowAction::Web => {
+                    if let Some(row) = self.reports.iter().find(|item| item.id == id) {
+                        let (_, url) = report::web_url(&row.id, row.trem);
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 右欄上方的狀態條與地震事件卡（預警、所在地預估、ML 機率、震度速報）。
+    fn right_event_cards(&mut self, ui: &mut Ui) {
+        let now = self.now_ms();
+        let mut stop_replay = false;
+        if let Some(replay) = self.replay.as_ref() {
+            let elapsed = replay.clock.elapsed(clock::now_millis()) / 1_000;
+            if replay_pill(ui, elapsed, replay.file_total_secs) {
+                stop_replay = true;
+            }
+        }
+        if stop_replay {
+            self.stop_replay();
+        }
+        let mut restart = false;
+        if let Some(version) = self.update_state.staged() {
+            if update_pill(ui, version).clicked() {
+                restart = true;
+            }
+        }
+        if restart {
+            update::restart();
+        }
+        self.eew_card(ui);
+        // 所在地預估卡：一場預警一張（最多兩張，避免溢出畫面）。
+        let multiple = self.board.active().len() > 1;
+        let mut shown = 0;
+        for (index, eew) in self.board.active().iter().enumerate() {
+            if shown >= 2 {
+                break;
+            }
+            if let Some(estimate) = self.local_estimate(eew, now) {
+                wave_timer_card(ui, &estimate, multiple.then_some(index + 1));
+                shown += 1;
+            }
+        }
+        if !self.board.active().is_empty() && self.clf_probs.is_some() {
+            self.clf_card(ui);
+        }
+        if self.board.active().is_empty() && self.shake.is_some() {
+            self.shake_card(ui);
+        }
     }
 
     /// 「ML 震度機率」卡片 —— 顯示所在地的 10 類震度機率（CLF 模型）。
@@ -2108,206 +2305,6 @@ impl TremGo {
         });
     }
 
-    /// 右緣地震報告抽屜 —— 收合時只剩細把手，展開時是滿高單一捲動清單。
-    fn reports_drawer(&mut self, ctx: &egui::Context) {
-        let screen_h = ctx.content_rect().height().max(120.0);
-        let expanded = self.reports_expanded;
-        let total_w = REPORT_HANDLE_WIDTH + if expanded { REPORT_DRAWER_WIDTH } else { 0.0 };
-        let now = self.now_ms();
-
-        // 重播中只顯示重播起點之前（以及正在重播）的報告。
-        let replay_start = self.replay.as_ref().map(|replay| replay.clock.start_ms());
-        let replay_id = self
-            .replay
-            .as_ref()
-            .and_then(|replay| replay.report_id.clone());
-        let items: Vec<ReportListItem> = self
-            .reports
-            .iter()
-            .filter(|item| match replay_start {
-                Some(start) => item.time < start || replay_id.as_deref() == Some(item.id.as_str()),
-                None => true,
-            })
-            .take(60)
-            .cloned()
-            .collect();
-
-        let mut toggle = false;
-        let mut action: Option<(String, ReportRowAction)> = None;
-
-        egui::Area::new(egui::Id::unique("reports-drawer"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::ZERO)
-            .show(ctx, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(total_w, screen_h), Sense::hover());
-                let painter = ui.painter().clone();
-
-                // 左緣把手：永遠可見，整條可點擊切換展開／收合。
-                let handle = Rect::from_min_max(
-                    rect.min,
-                    pos2(rect.min.x + REPORT_HANDLE_WIDTH, rect.max.y),
-                );
-                let handle_resp =
-                    ui.interact(handle, ui.scope_id().with("reports-handle"), Sense::click());
-                let handle_fill = if handle_resp.hovered() {
-                    Color32::from_rgb(0x4a, 0x4a, 0x4e)
-                } else {
-                    Color32::from_rgb(0x38, 0x38, 0x3c)
-                };
-                painter.rect_filled(handle, CornerRadius::ZERO, handle_fill);
-                // 箭頭方塊（與 TREM-Lite 相同：收合指左、展開指右）。
-                let arrow_rect = Rect::from_min_size(
-                    pos2(handle.min.x + 2.0, handle.min.y + 8.0),
-                    Vec2::splat(24.0),
-                );
-                painter.rect_filled(
-                    arrow_rect,
-                    CornerRadius::same(5),
-                    Color32::from_rgb(0x46, 0x46, 0x46),
-                );
-                painter.text(
-                    arrow_rect.center(),
-                    Align2::CENTER_CENTER,
-                    if expanded { "▶" } else { "◀" },
-                    theme::body(12.0),
-                    theme::TEXT,
-                );
-                // 直排「地震報告」四個字。
-                let text_top = (screen_h * 0.32).max(56.0);
-                for (index, ch) in "地震報告".chars().enumerate() {
-                    painter.text(
-                        pos2(handle.center().x, text_top + index as f32 * 22.0),
-                        Align2::CENTER_CENTER,
-                        ch.to_string(),
-                        theme::bold(13.0),
-                        theme::fade(theme::TEXT, 0.78),
-                    );
-                }
-                if handle_resp.clicked() {
-                    toggle = true;
-                }
-                let _ = handle_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if expanded {
-                        "收合地震報告"
-                    } else {
-                        "展開地震報告"
-                    });
-
-                if !expanded {
-                    return;
-                }
-
-                // 抽屜本體（不透明底色，滑動時文字不與地圖重疊）。
-                let body = Rect::from_min_max(pos2(handle.max.x, rect.min.y), rect.max);
-                painter.rect_filled(
-                    body,
-                    CornerRadius::ZERO,
-                    Color32::from_rgb(0x3e, 0x3e, 0x42),
-                );
-
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                child.spacing_mut().item_spacing = Vec2::ZERO;
-
-                // 標題列。
-                let (header, _) =
-                    child.allocate_exact_size(Vec2::new(body.width(), 44.0), Sense::hover());
-                let hp = child.painter().with_clip_rect(header);
-                hp.text(
-                    pos2(header.min.x + 14.0, header.center().y),
-                    Align2::LEFT_CENTER,
-                    "近期地震報告",
-                    theme::bold(14.0),
-                    theme::TEXT,
-                );
-                hp.text(
-                    pos2(header.max.x - 12.0, header.center().y),
-                    Align2::RIGHT_CENTER,
-                    format!("{} 筆", items.len()),
-                    theme::body(12.0),
-                    theme::fade(theme::TEXT, 0.6),
-                );
-
-                if items.is_empty() {
-                    child.add_space(28.0);
-                    let (empty_rect, _) =
-                        child.allocate_exact_size(Vec2::new(body.width(), 24.0), Sense::hover());
-                    child.painter().text(
-                        empty_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "載入地震報告中…",
-                        theme::body(13.0),
-                        theme::fade(theme::TEXT, 0.65),
-                    );
-                    return;
-                }
-
-                let scroll_h = (body.height() - 44.0 - 6.0).max(60.0);
-                child.scope(|ui| {
-                    let mut style = egui::style::ScrollStyle::floating();
-                    style.bar_width = 6.0;
-                    style.floating_width = 4.0;
-                    style.floating_allocated_width = 0.0;
-                    style.dormant_handle_opacity = 0.25;
-                    style.active_handle_opacity = 0.55;
-                    style.interact_handle_opacity = 0.9;
-                    ui.spacing_mut().scroll = style;
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ScrollArea::vertical()
-                        .id_salt("reports-drawer-scroll")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .animated(true)
-                        .wheel_scroll_multiplier(Vec2::new(1.0, 2.4))
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show(ui, |ui| {
-                            ui.set_width(REPORT_DRAWER_WIDTH - 16.0);
-                            ui.add_space(2.0);
-                            for (index, item) in items.iter().enumerate() {
-                                let replaying = replay_id.as_deref() == Some(item.id.as_str());
-                                let selected =
-                                    self.selected_report.as_deref() == Some(item.id.as_str());
-                                let featured = index == 0 && self.shake.is_none();
-                                if let Some(kind) =
-                                    report_drawer_item(ui, item, featured, selected, replaying, now)
-                                {
-                                    action = Some((item.id.clone(), kind));
-                                }
-                            }
-                            ui.add_space(6.0);
-                        });
-                });
-            });
-
-        if toggle {
-            self.reports_expanded = !self.reports_expanded;
-        }
-        if let Some((id, kind)) = action {
-            match kind {
-                ReportRowAction::OpenDetail => {
-                    self.selected_report = Some(id.clone());
-                    self.report_window = Some(id.clone());
-                    self.request_report_detail(&id);
-                }
-                ReportRowAction::Locate => self.focus_on_report(&id),
-                ReportRowAction::Replay => self.toggle_replay(&id),
-                ReportRowAction::Web => {
-                    if let Some(row) = self.reports.iter().find(|item| item.id == id) {
-                        let (_, url) = report::web_url(&row.id, row.trem);
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
-                    }
-                }
-            }
-        }
-    }
-
     /// 地震報告明細 —— 可拖曳、可關閉的獨立浮動視窗（不推擠抽屜清單）。
     fn report_detail_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.report_window.clone() else {
@@ -2324,7 +2321,7 @@ impl TremGo {
             .as_ref()
             .is_some_and(|replay| replay.report_id.as_deref() == Some(id.as_str()));
         let level = row.int.or(row.trem).unwrap_or(0).min(9);
-        let (link_label, link_url) = report::web_url(&row.id, row.trem);
+        let (_, link_url) = report::web_url(&row.id, row.trem);
         let mut open = true;
         let mut toggle_replay = false;
         let mut open_url: Option<String> = None;
@@ -2375,10 +2372,10 @@ impl TremGo {
                     if pill_button(ui, replay_label).clicked() {
                         toggle_replay = true;
                     }
-                    if pill_button(ui, link_label).clicked() {
+                    if pill_button(ui, "報告").clicked() {
                         open_url = Some(link_url.clone());
                     }
-                    if pill_button(ui, "地圖定位").clicked() {
+                    if pill_button(ui, "看震央").clicked() {
                         locate = true;
                     }
                     if pill_button(ui, "複製").clicked() {
@@ -2511,130 +2508,113 @@ impl TremGo {
         self.stations.iter().find(|station| station.id == id)
     }
 
-    /// 左上角固定顯示的「即時地動資料」—— 永遠顯示我的測站讀數，不被其他面板擠掉。
-    fn station_overlay(&self, ctx: &egui::Context) {
+    /// 「即時地動資料」島卡 —— 固定顯示「我的測站」的讀數，永遠放在右欄底部。
+    fn paint_station_island(&self, ui: &mut Ui, width: f32) {
         let id = self.config.location.station.trim().to_string();
         let station = self.configured_station();
         let place = station.map(station_place).unwrap_or_else(|| {
             self.config
                 .location_code()
                 .and_then(|code| self.names.get(&code))
-                .map(|(county, town)| format!("{county}{town}"))
+                .map(|(county, town)| format!("{county} {town}"))
                 .unwrap_or_else(|| "我的測站".to_string())
         });
         let reading = self.reading.get(&id);
         let trigger = self.reading.values().filter(|raw| raw.is_alert()).count();
-        egui::Area::new(egui::Id::unique("station-readout"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(EDGE, STATION_CARD_TOP))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 235))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                    ))
-                    .corner_radius(theme::RADIUS_ITEM)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(STATION_CARD_WIDTH);
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("即時地動資料")
-                                    .font(theme::bold(12.0))
-                                    .color(theme::MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(id.as_str())
-                                            .font(theme::body(11.0))
-                                            .color(theme::FAINT),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        let width = ui.available_width();
-                        let (row, _) =
-                            ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::hover());
-                        let painter = ui.painter().with_clip_rect(row);
-                        let badge_side = 46.0;
-                        let badge = Rect::from_min_size(
-                            pos2(row.max.x - badge_side, row.center().y - badge_side / 2.0),
-                            Vec2::splat(badge_side),
-                        );
-                        let level = reading
-                            .map(|raw| level_from_float(raw.i).min(9))
-                            .unwrap_or(0);
-                        painter.rect_filled(
-                            badge,
-                            CornerRadius::same(8),
-                            theme::INTENSITY[level as usize],
-                        );
-                        painter.text(
-                            badge.center(),
-                            Align2::CENTER_CENTER,
-                            theme::intensity_label(level),
-                            theme::bold(24.0),
-                            theme::intensity_text_color(level),
-                        );
-                        let text_w = (badge.min.x - row.min.x - 8.0).max(0.0);
-                        let name_font = theme::bold(16.0);
-                        let name = truncate_to_width(&painter, &place, &name_font, text_w);
-                        painter.text(
-                            pos2(row.min.x, row.min.y + 12.0),
-                            Align2::LEFT_CENTER,
-                            name,
-                            name_font,
-                            theme::TEXT,
-                        );
-                        let raw_i = reading
-                            .map(|raw| format!("{:.1}", raw.i))
-                            .unwrap_or_else(|| "---".to_string());
-                        let pga = reading
-                            .map(|raw| format!("{:.2}", raw.pga))
-                            .unwrap_or_else(|| "---".to_string());
-                        painter.text(
-                            pos2(row.min.x, row.min.y + 36.0),
-                            Align2::LEFT_CENTER,
-                            format!("震度 {raw_i}"),
-                            theme::bold(12.5),
-                            theme::TEXT,
-                        );
-                        painter.text(
-                            pos2(badge.min.x - 8.0, row.min.y + 36.0),
-                            Align2::RIGHT_CENTER,
-                            format!("加速度 {pga}"),
-                            theme::body(12.0),
-                            theme::MUTED,
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("觸發測站")
-                                    .font(theme::body(11.0))
-                                    .color(theme::FAINT),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let color = if trigger > 0 {
-                                        theme::EEW_WARN
-                                    } else {
-                                        theme::MUTED
-                                    };
-                                    ui.label(
-                                        RichText::new(format!("{trigger}"))
-                                            .font(theme::bold(12.0))
-                                            .color(color),
-                                    );
-                                },
-                            );
-                        });
-                    });
-            });
+
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, STATION_CARD_H), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 242),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            egui::StrokeKind::Inside,
+        );
+
+        let header_y = rect.min.y + 16.0;
+        painter.text(
+            pos2(rect.min.x + 12.0, header_y),
+            Align2::LEFT_CENTER,
+            "即時地動資料",
+            theme::bold(12.5),
+            theme::fade(theme::TEXT, 0.85),
+        );
+        let trigger_color = if trigger > 0 {
+            theme::EEW_WARN
+        } else {
+            theme::MUTED
+        };
+        painter.text(
+            pos2(rect.max.x - 12.0, header_y),
+            Align2::RIGHT_CENTER,
+            format!("觸發 {trigger}"),
+            theme::body(11.5),
+            trigger_color,
+        );
+
+        let badge = Rect::from_min_size(
+            pos2(rect.min.x + 12.0, rect.min.y + 40.0),
+            Vec2::splat(58.0),
+        );
+        let level = reading
+            .map(|raw| level_from_float(raw.i).min(9))
+            .unwrap_or(0);
+        painter.rect_filled(
+            badge,
+            CornerRadius::same(10),
+            theme::INTENSITY[level as usize],
+        );
+        painter.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            theme::intensity_label(level),
+            theme::bold(28.0),
+            theme::intensity_text_color(level),
+        );
+
+        let text_x = badge.max.x + 12.0;
+        let text_w = (rect.max.x - 12.0 - text_x).max(0.0);
+        let name_font = theme::bold(16.0);
+        let name = truncate_to_width(painter, &place, &name_font, text_w);
+        painter.text(
+            pos2(text_x, rect.min.y + 50.0),
+            Align2::LEFT_CENTER,
+            name,
+            name_font,
+            theme::TEXT,
+        );
+        let raw_i = reading
+            .map(|raw| format!("{:.1}", raw.i))
+            .unwrap_or_else(|| "---".to_string());
+        let pga = reading
+            .map(|raw| format!("{:.2}", raw.pga))
+            .unwrap_or_else(|| "---".to_string());
+        painter.text(
+            pos2(text_x, rect.min.y + 72.0),
+            Align2::LEFT_CENTER,
+            format!("震度 {raw_i}"),
+            theme::bold(13.5),
+            theme::TEXT,
+        );
+        painter.text(
+            pos2(text_x, rect.min.y + 93.0),
+            Align2::LEFT_CENTER,
+            format!("加速度 {pga}"),
+            theme::body(12.0),
+            theme::MUTED,
+        );
+        painter.text(
+            pos2(rect.max.x - 12.0, rect.min.y + 93.0),
+            Align2::RIGHT_CENTER,
+            id.as_str(),
+            theme::body(10.5),
+            theme::FAINT,
+        );
     }
 
     /// 設定視窗 —— 獨立原生視窗，左側選單（TREM-Lite 風格）。
@@ -2655,6 +2635,15 @@ impl TremGo {
             if vctx.input(|input| input.viewport().close_requested()) {
                 close = true;
             }
+            if !close && vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.settings.station_picker_open {
+                    // 選單開著時 Esc 只關選單。
+                    self.settings.station_picker_open = false;
+                } else {
+                    close = true;
+                    vctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -2664,38 +2653,10 @@ impl TremGo {
                 .show(ui, |ui| {
                     self.settings_shell(ui, &mut changes);
                 });
-            if !close && self.settings.open {
-                let picker_was_open = self.settings.station_picker_open;
-                if picker_was_open {
-                    let picked = self.station_picker_popup(&vctx);
-                    if let Some(id) = picked {
-                        if self.config.location.station != id {
-                            let code = self
-                                .stations
-                                .iter()
-                                .find(|s| s.id == id)
-                                .map(|station| station.code);
-                            if let Some(code) = code {
-                                self.config.location.area = code.to_string();
-                            }
-                            self.config.location.station = id;
-                            changes.save = true;
-                            changes.station_changed = true;
-                        }
-                        self.settings.station_picker_open = false;
-                        self.settings.picker_rect = None;
-                    }
-                } else if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                    vctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
         });
         if close || !self.settings.open {
             self.settings.open = false;
             self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
-            self.settings.picker_button_rect = None;
             self.settings.confirm_reset = false;
         }
         self.apply_settings_changes(changes);
@@ -2730,7 +2691,6 @@ impl TremGo {
                 self.settings.tab = tab;
                 self.settings.confirm_reset = false;
                 self.settings.station_picker_open = false;
-                self.settings.picker_rect = None;
             }
         }
 
@@ -2768,11 +2728,10 @@ impl TremGo {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
             );
         }
-        main_ui.painter().text(
+        paint_close_icon(
+            main_ui.painter(),
             close_rect.center(),
-            Align2::CENTER_CENTER,
-            "✕",
-            theme::body(15.0),
+            11.0,
             if close_resp.hovered() {
                 SET_TEXT
             } else {
@@ -2785,7 +2744,6 @@ impl TremGo {
         {
             self.settings.open = false;
             self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
 
@@ -2869,8 +2827,6 @@ impl TremGo {
             self.ctx
                 .send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
             self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
-            self.settings.picker_button_rect = None;
             self.settings.confirm_reset = false;
             if self.settings.toast.is_none() {
                 self.settings.toast = Some(("已還原預設設定".to_string(), clock::now_millis()));
@@ -2878,14 +2834,14 @@ impl TremGo {
             self.clf_probs = None;
             self.refresh_clf();
             self.focused_report = None;
-            self.last_focus_ms = 0;
+            self.focus_event_key.clear();
             return;
         }
         if changes.station_changed {
             self.clf_probs = None;
             self.refresh_clf();
             self.focused_report = None;
-            self.last_focus_ms = 0;
+            self.focus_event_key.clear();
         }
         if let Some(enabled) = changes.autostart {
             crate::apply_autostart(enabled);
@@ -2939,28 +2895,26 @@ impl TremGo {
         let here_multi = here.as_ref().is_some_and(|(.., multi)| *multi);
         let has_stations = !self.stations.is_empty();
 
+        let mut picked_station: Option<String> = None;
+        let picker_open = self.settings.station_picker_open;
         settings_group(
             ui,
             "我的測站",
-            Some("主畫面左上角固定顯示這個測站的即時震度與加速度。"),
+            Some("主畫面右側的「即時地動資料」島卡固定顯示這個測站的即時震度與加速度。"),
             |ui| {
-                settings_row_split(ui, false, "測站", None, |ui| {
+                settings_row_split(ui, picker_open && has_stations, "測站", None, |ui| {
                     if has_stations {
-                        let open = self.settings.station_picker_open;
-                        let resp = station_field_button(ui, &station_text, open);
-                        self.settings.picker_button_rect = Some(resp.rect);
+                        let resp = station_field_button(ui, &station_text, picker_open);
                         if resp.clicked() {
-                            self.settings.station_picker_open = !open;
+                            self.settings.station_picker_open = !picker_open;
                             if self.settings.station_picker_open {
                                 self.settings.picker_city = here_city.clone();
                                 self.settings.picker_town =
                                     if here_multi { here_town } else { None };
-                            } else {
-                                self.settings.picker_rect = None;
+                                self.settings.picker_scroll_once = true;
                             }
                         }
                     } else {
-                        self.settings.picker_button_rect = None;
                         ui.label(
                             RichText::new("測站清單載入中…")
                                 .font(theme::body(13.0))
@@ -2968,11 +2922,30 @@ impl TremGo {
                         );
                     }
                 });
+                if picker_open && has_stations {
+                    picked_station = self.station_picker_inline(ui);
+                    if picked_station.is_some() {
+                        self.settings.station_picker_open = false;
+                    }
+                }
             },
         );
+        if let Some(id) = picked_station {
+            if self.config.location.station != id {
+                let code = self
+                    .stations
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|station| station.code);
+                if let Some(code) = code {
+                    self.config.location.area = code.to_string();
+                }
+                self.config.location.station = id;
+                changes.save = true;
+                changes.station_changed = true;
+            }
+        }
 
-        let mut idle_changed = false;
-        let mut auto_changed = false;
         settings_group(ui, "地圖", None, |ui| {
             settings_row_split(
                 ui,
@@ -3000,13 +2973,14 @@ impl TremGo {
         if idle_changed {
             changes.save = true;
             self.focused_report = None;
-            self.last_focus_ms = 0;
+            self.focus_event_key.clear();
         }
         if auto_changed {
             changes.save = true;
             if self.config.behavior.focus_map_when_eew {
+                self.focus_locked = false;
                 self.focused_report = None;
-                self.last_focus_ms = 0;
+                self.focus_event_key.clear();
             } else {
                 self.fit_taiwan();
             }
@@ -3329,7 +3303,7 @@ impl TremGo {
         let mut download = false;
         let mut dismiss = false;
         let mut restart = false;
-        let (status, status_color, can_download, can_restart) = match &state {
+        let (status, _, can_download, can_restart) = match &state {
             UpdateState::Idle => (
                 "按「檢查更新」看看有沒有新版本。".to_string(),
                 SET_MUTED,
@@ -3383,38 +3357,18 @@ impl TremGo {
                             .color(SET_MUTED),
                     );
                 });
-                settings_row(ui, true, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("更新狀態")
-                                    .font(theme::bold(14.0))
-                                    .color(SET_TEXT),
-                            );
-                            ui.label(
-                                RichText::new(status.as_str())
-                                    .font(theme::body(12.5))
-                                    .color(status_color),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if can_restart && setting_button(ui, "立即重新啟動", false).clicked()
-                            {
-                                restart = true;
-                            }
-                            if can_download {
-                                if setting_button(ui, "下載", false).clicked() {
-                                    download = true;
-                                }
-                                if setting_button(ui, "不要", false).clicked() {
-                                    dismiss = true;
-                                }
-                            }
-                        });
-                    });
+                settings_row_split(ui, true, "更新狀態", Some(status.as_str()), |ui| {
+                    if can_restart && setting_button(ui, "立即重新啟動", false).clicked() {
+                        restart = true;
+                    }
+                    if can_download {
+                        if setting_button(ui, "下載", false).clicked() {
+                            download = true;
+                        }
+                        if setting_button(ui, "不要", false).clicked() {
+                            dismiss = true;
+                        }
+                    }
                 });
             },
         );
@@ -3460,7 +3414,7 @@ impl TremGo {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-            paint_logo(&ui.painter().with_clip_rect(rect), rect);
+            paint_logo(ui.painter(), rect);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
@@ -3587,13 +3541,13 @@ impl TremGo {
                 Some("把所有設定還原成預設值（含我的測站）"),
                 |ui| {
                     if confirm {
-                        if setting_button(ui, "取消", false).clicked() {
-                            self.settings.confirm_reset = false;
-                        }
                         if setting_button(ui, "確定還原", true).clicked() {
                             self.settings.confirm_reset = false;
                             changes.reset = true;
                             changes.save = true;
+                        }
+                        if setting_button(ui, "取消", false).clicked() {
+                            self.settings.confirm_reset = false;
                         }
                     } else if setting_button(ui, "還原預設", true).clicked() {
                         self.settings.confirm_reset = true;
@@ -3670,197 +3624,196 @@ impl TremGo {
         tree
     }
 
-    /// 我的測站級聯選單（縣市 → 鄉鎮市區 → 測站）—— 浮動在設定視窗上層。
+    /// 我的測站級聯選單（縣市 → 鄉鎮市區 → 測站）—— 內嵌在設定卡片裡，不開浮動視窗。
+    ///
+    /// 三欄固定同寬等高、各自有明顯捲軸；單站鄉鎮點下去立即生效，多站鄉鎮在右欄選站號。
     /// 回傳這幀剛選定的測站 ID。
-    fn station_picker_popup(&mut self, ctx: &egui::Context) -> Option<String> {
-        if !self.settings.station_picker_open {
-            return None;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
-            return None;
-        }
-        let Some(field) = self.settings.picker_button_rect else {
-            self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
-            return None;
-        };
-        let pointer = ctx.input(|i| i.pointer.interact_pos());
-        let clicked = ctx.input(|i| i.pointer.any_click());
-        let scrolled = ctx.input(|i| i.smooth_scroll_delta != Vec2::ZERO);
-        if clicked || scrolled {
-            let inside_popup = pointer.is_some_and(|pos| {
-                self.settings
-                    .picker_rect
-                    .is_some_and(|rect| rect.contains(pos))
-            });
-            let inside_button = pointer.is_some_and(|pos| field.contains(pos));
-            let dismiss = if clicked {
-                !inside_popup && !inside_button
-            } else {
-                !inside_popup
-            };
-            if dismiss {
-                self.settings.station_picker_open = false;
-                self.settings.picker_rect = None;
-                return None;
+    fn station_picker_inline(&mut self, ui: &mut Ui) -> Option<String> {
+        let tree = self.station_tree();
+        let current_id = self.config.location.station.trim().to_string();
+        let mut here_city: Option<String> = None;
+        let mut here_code: Option<u32> = None;
+        for city in &tree {
+            for town in &city.towns {
+                if town.ids.contains(&current_id) {
+                    here_city = Some(city.city.clone());
+                    here_code = Some(town.code);
+                }
             }
         }
 
-        let tree = self.station_tree();
-        let current_id = self.config.location.station.trim().to_string();
-        let here_city = tree
-            .iter()
-            .find(|city| city.towns.iter().any(|town| town.ids.contains(&current_id)))
-            .map(|city| city.city.clone());
-        let here_code = tree
-            .iter()
-            .flat_map(|city| city.towns.iter())
-            .find(|town| town.ids.contains(&current_id))
-            .map(|town| town.code);
+        let width = ui.available_width();
+        let strip_h = 38.0;
+        let pad_x = 12.0;
+        let gap = 8.0;
+        let col_h = 268.0;
+        let bottom_pad = 12.0;
+        let total_h = strip_h + 8.0 + col_h + bottom_pad;
+        let (panel, _) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+        let painter = ui.painter().clone();
 
-        const COL_W: f32 = 150.0;
-        let screen = ctx.content_rect();
-        let popup_w = COL_W * 3.0 + 2.0 + 12.0;
-        let x = field
-            .min
-            .x
-            .min((screen.max.x - popup_w - 8.0).max(screen.min.x + 8.0));
-        let space_below = screen.max.y - field.max.y - 6.0;
-        let space_above = field.min.y - screen.min.y - 6.0;
-        let open_above = space_below < 220.0 && space_above > space_below;
+        // 上方導覽條：路徑提示 + 收起按鈕。
+        painter.hline(
+            panel.x_range(),
+            panel.min.y,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)),
+        );
+        let crumb = match (&self.settings.picker_city, self.settings.picker_town) {
+            (Some(city), Some(code)) => {
+                let town = tree
+                    .iter()
+                    .find(|c| &c.city == city)
+                    .and_then(|c| c.towns.iter().find(|t| t.code == code))
+                    .map(|t| t.town.as_str())
+                    .unwrap_or("");
+                format!("{city} › {town}")
+            }
+            (Some(city), None) => city.clone(),
+            (None, _) => "請選擇縣市（單站鄉鎮點鄉鎮即可）".to_string(),
+        };
+        painter.text(
+            pos2(panel.min.x + 16.0, panel.min.y + strip_h / 2.0),
+            Align2::LEFT_CENTER,
+            crumb,
+            theme::body(12.5),
+            SET_MUTED,
+        );
+
+        let close_rect = Rect::from_center_size(
+            pos2(panel.max.x - 38.0, panel.min.y + strip_h / 2.0),
+            Vec2::new(44.0, 24.0),
+        );
+        let close_id = ui.make_persistent_id("picker-inline-close");
+        let close_resp = ui.interact(close_rect, close_id, Sense::click());
+        let close_bg = if close_resp.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x17)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)
+        };
+        painter.rect_filled(close_rect, CornerRadius::same(6), close_bg);
+        painter.text(
+            close_rect.center(),
+            Align2::CENTER_CENTER,
+            "收起",
+            theme::body(12.0),
+            SET_TEXT,
+        );
+        let close_clicked = close_resp.clicked();
+        let _ = close_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("收起測站選單");
+
+        let cols_w = (width - pad_x * 2.0 - gap * 2.0).max(180.0);
+        let col_w = cols_w / 3.0;
+        let top = panel.min.y + strip_h + 8.0;
+        let rect_at = |index: usize| {
+            Rect::from_min_size(
+                pos2(panel.min.x + pad_x + index as f32 * (col_w + gap), top),
+                Vec2::new(col_w, col_h),
+            )
+        };
 
         let mut picked: Option<String> = None;
-        let area = if open_above {
-            egui::Area::new(egui::Id::unique("station-picker"))
-                .order(egui::Order::Foreground)
-                .anchor(
-                    Align2::LEFT_BOTTOM,
-                    Vec2::new(x - screen.min.x, (field.min.y - 6.0) - screen.max.y),
-                )
-        } else {
-            egui::Area::new(egui::Id::unique("station-picker"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos2(x, field.max.y + 6.0))
-        };
-        let area_resp = area.show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(SET_CARD)
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 0x24),
-                ))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(4, 4))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let row = ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        picker_column(ui, "station-picker-cities", |ui| {
-                            if tree.is_empty() {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("測站清單載入中…")
-                                        .font(theme::body(12.5))
-                                        .color(SET_HINT),
-                                );
-                                return;
-                            }
-                            for city in &tree {
-                                let open = self.settings.picker_city.as_deref()
-                                    == Some(city.city.as_str());
-                                let here = here_city.as_deref() == Some(city.city.as_str());
-                                if picker_item(ui, &city.city, open, here, None) {
-                                    self.settings.picker_city = Some(city.city.clone());
-                                    self.settings.picker_town = None;
-                                }
-                            }
-                        });
-                        ui.add_space(1.0);
-                        picker_column(ui, "station-picker-towns", |ui| {
-                            let Some(city_name) = self.settings.picker_city.as_deref() else {
-                                return;
-                            };
-                            let Some(city) = tree.iter().find(|city| city.city == city_name) else {
-                                return;
-                            };
-                            for town in &city.towns {
-                                let open = self.settings.picker_town == Some(town.code);
-                                let here = here_code == Some(town.code);
-                                let trailing = if town.ids.len() > 1 {
-                                    Some(format!("{} 站 ›", town.ids.len()))
-                                } else {
-                                    None
-                                };
-                                if picker_item(ui, &town.town, open, here, trailing.as_deref()) {
-                                    if town.ids.len() == 1 {
-                                        picked = Some(town.ids[0].clone());
-                                    } else {
-                                        self.settings.picker_town = Some(town.code);
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(1.0);
-                        picker_column(ui, "station-picker-stations", |ui| {
-                            let (Some(city_name), Some(code)) = (
-                                self.settings.picker_city.as_deref(),
-                                self.settings.picker_town,
-                            ) else {
-                                return;
-                            };
-                            let Some(city) = tree.iter().find(|city| city.city == city_name) else {
-                                return;
-                            };
-                            let Some(town) = city.towns.iter().find(|town| town.code == code)
-                            else {
-                                return;
-                            };
-                            if town.ids.len() <= 1 {
-                                return;
-                            }
-                            for id in &town.ids {
-                                let current = id == &current_id;
-                                if picker_item(ui, id, false, current, None) {
-                                    picked = Some(id.clone());
-                                }
-                            }
-                        });
+        let scroll_once = self.settings.picker_scroll_once;
+
+        // 欄 0：縣市。
+        picker_list_column(ui, "picker-inline-cities", rect_at(0), "縣市", |ui| {
+            for city in &tree {
+                let open = self.settings.picker_city.as_deref() == Some(city.city.as_str());
+                let current = here_city.as_deref() == Some(city.city.as_str());
+                let scroll_to = scroll_once && open;
+                if picker_item(ui, &city.city, open, current, None, scroll_to) {
+                    self.settings.picker_city = Some(city.city.clone());
+                    // 若這個縣市剛好包含目前測站鄉鎮且該鄉鎮有多站，直接帶出右欄。
+                    self.settings.picker_town = here_code.filter(|code| {
+                        city.towns
+                            .iter()
+                            .any(|t| t.code == *code && t.ids.len() > 1)
                     });
-                    let line = Color32::from_rgba_unmultiplied(255, 255, 255, 0x12);
-                    let rect = row.response.rect;
-                    let x1 = rect.min.x + COL_W + 0.5;
-                    let x2 = rect.min.x + COL_W + 1.0 + COL_W + 0.5;
-                    ui.painter()
-                        .vline(x1, rect.y_range(), Stroke::new(1.0, line));
-                    ui.painter()
-                        .vline(x2, rect.y_range(), Stroke::new(1.0, line));
-                });
+                }
+            }
         });
+
+        // 欄 1：鄉鎮市區。
+        picker_list_column(ui, "picker-inline-towns", rect_at(1), "鄉鎮市區", |ui| {
+            let selected_city = self.settings.picker_city.clone();
+            let city = selected_city
+                .as_deref()
+                .and_then(|name| tree.iter().find(|c| c.city == name));
+            let Some(city) = city else {
+                picker_hint(ui, "請先選擇左邊的縣市");
+                return;
+            };
+            for town in &city.towns {
+                let open = self.settings.picker_town == Some(town.code);
+                let current = here_code == Some(town.code);
+                let trailing = if town.ids.len() > 1 {
+                    Some(format!("{} ›", town.ids.len()))
+                } else {
+                    None
+                };
+                let scroll_to = scroll_once && open;
+                if picker_item(
+                    ui,
+                    &town.town,
+                    open,
+                    current,
+                    trailing.as_deref(),
+                    scroll_to,
+                ) {
+                    if town.ids.len() == 1 {
+                        picked = Some(town.ids[0].clone());
+                    } else {
+                        self.settings.picker_town = Some(town.code);
+                    }
+                }
+            }
+        });
+
+        // 欄 2：測站站號（同鄉鎮多站才需要選）。
+        picker_list_column(ui, "picker-inline-stations", rect_at(2), "測站", |ui| {
+            let (Some(city_name), Some(code)) = (
+                self.settings.picker_city.as_deref(),
+                self.settings.picker_town,
+            ) else {
+                picker_hint(ui, "同鄉鎮有多個測站時，在這裡選站號");
+                return;
+            };
+            let town = tree
+                .iter()
+                .find(|c| c.city == city_name)
+                .and_then(|c| c.towns.iter().find(|t| t.code == code));
+            let Some(town) = town.filter(|t| t.ids.len() > 1) else {
+                picker_hint(ui, "這個鄉鎮只有一個測站，點鄉鎮就選好了");
+                return;
+            };
+            for id in &town.ids {
+                let current = id == &current_id;
+                let scroll_to = scroll_once && current;
+                if picker_item(ui, id, false, current, None, scroll_to) {
+                    picked = Some(id.clone());
+                }
+            }
+        });
+
+        self.settings.picker_scroll_once = false;
+        if close_clicked {
+            self.settings.station_picker_open = false;
+        }
         if picked.is_some() {
             self.settings.station_picker_open = false;
-            self.settings.picker_rect = None;
-        } else {
-            self.settings.picker_rect = Some(area_resp.response.rect);
         }
         picked
     }
 
-    /// 左上角的主頁（房子）與設定（齒輪）圓形按鈕；手動鎖定自動對焦時房子按鈕帶黃圈。
+    /// 左上角的主頁（房子）與設定（齒輪）圓形按鈕。
     fn top_left(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("top-left"))
             .anchor(Align2::LEFT_TOP, Vec2::new(EDGE, EDGE))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
-                    let home = circle_button(ui, "⌂");
-                    if self.focus_locked {
-                        ui.painter().circle_stroke(
-                            home.rect.center(),
-                            19.5,
-                            Stroke::new(2.0, theme::EEW_WARN),
-                        );
-                    }
+                    let home = circle_button(ui, "");
+                    paint_home_icon(ui.painter(), home.rect.center(), theme::TEXT);
                     let tip = if self.focus_locked {
                         "回到臺灣全圖並恢復自動對焦（目前手動鎖定中）"
                     } else {
@@ -3870,7 +3823,9 @@ impl TremGo {
                         self.fit_taiwan();
                     }
                     ui.add_space(10.0);
-                    if circle_button(ui, "⚙").on_hover_text("設定").clicked() {
+                    let gear = circle_button(ui, "");
+                    paint_gear_icon(ui.painter(), gear.rect.center(), theme::TEXT);
+                    if gear.on_hover_text("設定").clicked() {
                         if self.settings.open {
                             ctx.send_viewport_cmd_to(
                                 settings_viewport_id(),
@@ -4076,9 +4031,7 @@ impl eframe::App for TremGo {
         egui::CentralPanel::no_frame().show(ui, |ui| self.map_panel(ui));
 
         let ctx = ui.ctx().clone();
-        self.side_panel(&ctx);
-        self.reports_drawer(&ctx);
-        self.station_overlay(&ctx);
+        self.right_islands(&ctx);
         self.report_detail_window(&ctx);
         self.top_left(&ctx);
         self.show_settings(&ctx);
@@ -4714,27 +4667,124 @@ fn county_row(ui: &mut Ui, county: &str, intensity: u8) {
 /// 畫簡單的 logo —— 深色圓底加上藍色震波，與 assets/logo.svg 一致。
 fn paint_logo(painter: &egui::Painter, rect: Rect) {
     let center = rect.center();
-    let radius = rect.width().min(rect.height()) / 2.0;
-    painter.circle_filled(center, radius, theme::SURFACE_VARIANT);
+    let side = rect.width().min(rect.height());
+    let radius = (side / 2.0 - 4.0).max(6.0);
     painter.circle_stroke(center, radius, Stroke::new(2.0, theme::WAVE_P));
-    let w = radius * 1.2;
-    let h = radius * 0.62;
+    let w = radius * 1.3;
+    let h = radius * 0.58;
     let points = [
-        pos2(center.x - w, center.y),
-        pos2(center.x - w * 0.45, center.y),
-        pos2(center.x - w * 0.22, center.y - h),
-        pos2(center.x + w * 0.12, center.y + h),
-        pos2(center.x + w * 0.38, center.y),
-        pos2(center.x + w, center.y),
+        pos2(center.x - w * 0.5, center.y),
+        pos2(center.x - w * 0.28, center.y),
+        pos2(center.x - w * 0.14, center.y - h),
+        pos2(center.x + w * 0.08, center.y + h),
+        pos2(center.x + w * 0.22, center.y),
+        pos2(center.x + w * 0.5, center.y),
     ];
     for pair in points.windows(2) {
-        painter.line_segment([pair[0], pair[1]], Stroke::new(2.5, theme::WAVE_P));
+        painter.line_segment([pair[0], pair[1]], Stroke::new(2.4, theme::WAVE_P));
     }
 }
 
-/// 依比例擴張 `bounds`；單點或很小的範圍至少給約 20 公里的可見範圍。
+/// 小箭頭的方向（全部用線段畫，不依賴字型符號）。
+#[derive(Clone, Copy, Debug)]
+enum ChevronDir {
+    Left,
+    Right,
+    Down,
+    Up,
+}
+
+fn paint_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    dir: ChevronDir,
+    color: Color32,
+) {
+    let s = size * 0.5;
+    let stroke = Stroke::new(2.0, color);
+    let points = match dir {
+        ChevronDir::Left => [
+            pos2(center.x + s * 0.35, center.y - s),
+            pos2(center.x - s * 0.35, center.y),
+            pos2(center.x + s * 0.35, center.y + s),
+        ],
+        ChevronDir::Right => [
+            pos2(center.x - s * 0.35, center.y - s),
+            pos2(center.x + s * 0.35, center.y),
+            pos2(center.x - s * 0.35, center.y + s),
+        ],
+        ChevronDir::Down => [
+            pos2(center.x - s, center.y - s * 0.35),
+            pos2(center.x, center.y + s * 0.35),
+            pos2(center.x + s, center.y - s * 0.35),
+        ],
+        ChevronDir::Up => [
+            pos2(center.x - s, center.y + s * 0.35),
+            pos2(center.x, center.y - s * 0.35),
+            pos2(center.x + s, center.y + s * 0.35),
+        ],
+    };
+    painter.add(egui::Shape::line(points.to_vec(), stroke));
+}
+
+fn paint_close_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let stroke = Stroke::new(1.8, color);
+    painter.line_segment(
+        [
+            pos2(center.x - r, center.y - r),
+            pos2(center.x + r, center.y + r),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r, center.y + r),
+            pos2(center.x + r, center.y - r),
+        ],
+        stroke,
+    );
+}
+
+fn paint_home_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    let top = pos2(center.x, center.y - 9.0);
+    let left_eave = pos2(center.x - 9.0, center.y - 1.0);
+    let right_eave = pos2(center.x + 9.0, center.y - 1.0);
+    painter.line_segment([left_eave, top], stroke);
+    painter.line_segment([top, right_eave], stroke);
+    let body = Rect::from_min_max(
+        pos2(center.x - 6.5, center.y - 2.0),
+        pos2(center.x + 6.5, center.y + 8.0),
+    );
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(1),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    // 8 齒星形外框 + 中心孔，全部用線段與圓描邊。
+    let mut points = Vec::with_capacity(33);
+    for i in 0..32 {
+        let angle = std::f32::consts::TAU * i as f32 / 32.0;
+        let radius = if (i / 2).is_multiple_of(2) { 9.0 } else { 6.5 };
+        points.push(pos2(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::closed_line(points, stroke));
+    painter.circle_stroke(center, 3.0, stroke);
+}
+
+/// 依比例擴張 `bounds`；單點或很小的範圍至少給約 130 公里的可見範圍。
 fn expand_bounds(bounds: Rect, pad: f32) -> Rect {
-    let min_side = 0.18;
+    let min_side = 1.2;
     let size = Vec2::new(bounds.width().max(min_side), bounds.height().max(min_side));
     Rect::from_center_size(bounds.center(), size + size * (pad * 2.0))
 }
@@ -4810,8 +4860,8 @@ fn settings_row(ui: &mut Ui, divider: bool, add: impl FnOnce(&mut Ui)) {
     let response = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(16, 8))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(32.0);
+            let w = ui.available_width();
+            ui.set_width(w);
             add(ui);
         });
     if divider {
@@ -4833,21 +4883,101 @@ fn settings_row_split(
     add_control: impl FnOnce(&mut Ui),
 ) {
     settings_row(ui, divider, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            add_control(ui);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(label).font(theme::bold(14.0)).color(SET_TEXT));
-                    if let Some(hint) = hint {
-                        ui.label(RichText::new(hint).font(theme::body(12.5)).color(SET_HINT));
-                    }
-                });
-            });
-        });
+        let width = ui.available_width();
+        // 左側文字欄寬度：先幫右側控制項預留空間，這樣列高在配置前就能算準。
+        let control_reserve = (width * 0.44).min(240.0).max(90.0);
+        let text_w = (width - control_reserve - 24.0).max(80.0);
+        let label_font = theme::bold(14.0);
+        let hint_font = theme::body(12.5);
+        let painter = ui.painter().clone();
+        let label_galley = painter.layout_no_wrap(label.to_string(), label_font.clone(), SET_TEXT);
+        let label_h = label_galley.size().y.max(18.0);
+        let hint_lines: Vec<String> = hint
+            .map(|text| wrap_to_width(&painter, text, &hint_font, text_w, 3))
+            .unwrap_or_default();
+        let hint_line_h = painter
+            .layout_no_wrap("中".to_string(), hint_font.clone(), SET_HINT)
+            .size()
+            .y
+            .max(16.0);
+        let hint_block_h = if hint_lines.is_empty() {
+            0.0
+        } else {
+            3.0 + hint_lines.len() as f32 * hint_line_h
+        };
+        let content_h = (label_h + hint_block_h).max(34.0);
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, content_h), Sense::hover());
+
+        // 右側控制項：限定在固定高度的子 Ui 裡右對齊，絕不占用整頁高度。
+        let controls_rect = Rect::from_min_max(
+            pos2(row_rect.min.x + width - control_reserve, row_rect.min.y),
+            row_rect.max,
+        );
+        let mut controls_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(controls_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        controls_ui.spacing_mut().item_spacing.x = 8.0;
+        add_control(&mut controls_ui);
+
+        let text_x = row_rect.min.x;
+        let top_y = row_rect.center().y - (label_h + hint_block_h) * 0.5;
+        let label_shown = truncate_to_width(&painter, label, &label_font, text_w);
+        painter.text(
+            pos2(text_x, top_y + label_h * 0.5),
+            Align2::LEFT_CENTER,
+            label_shown,
+            label_font,
+            SET_TEXT,
+        );
+        for (index, line) in hint_lines.iter().enumerate() {
+            let y = top_y + label_h + 3.0 + (index as f32 + 0.5) * hint_line_h;
+            painter.text(
+                pos2(text_x, y),
+                Align2::LEFT_CENTER,
+                line.as_str(),
+                hint_font.clone(),
+                SET_HINT,
+            );
+        }
     });
+}
+
+/// 把一段文字依像素寬度折行（中文字寬不一，用 galley 實測最準，最多 `max_lines` 行）。
+fn wrap_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        let mut candidate = current.clone();
+        candidate.push(ch);
+        let w = painter
+            .layout_no_wrap(candidate.clone(), font.clone(), SET_HINT)
+            .size()
+            .x;
+        if w > max_width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current.push(ch);
+            if lines.len() >= max_lines {
+                break;
+            }
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 /// 綠色開關（42×24）—— 對應 TREM-Lite `.settings-switch`。
@@ -5010,99 +5140,161 @@ fn station_field_button(ui: &mut Ui, text: &str, open: bool) -> Response {
         Stroke::new(1.0, stroke_color),
         egui::StrokeKind::Inside,
     );
-    let text_y = rect.center().y - galley.size().y / 2.0;
-    painter.galley(pos2(rect.min.x + 10.0, text_y), galley, SET_TEXT);
+    let shown = truncate_to_width(painter, text, &theme::body(13.5), (width - 42.0).max(20.0));
     painter.text(
-        pos2(rect.max.x - 12.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "▾",
-        theme::body(11.0),
+        pos2(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        theme::body(13.5),
+        SET_TEXT,
+    );
+    paint_chevron(
+        painter,
+        pos2(rect.max.x - 16.0, rect.center().y),
+        9.0,
+        if open {
+            ChevronDir::Up
+        } else {
+            ChevronDir::Down
+        },
         SET_MUTED,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 級聯選單的一欄（固定寬 150、最高 320、內容不滿時縮到內容高度）。
-fn picker_column(ui: &mut Ui, id: &'static str, add: impl FnOnce(&mut Ui)) {
-    ui.scope(|ui| {
-        ui.set_width(150.0);
-        ui.set_min_height(120.0);
-        let mut style = egui::style::ScrollStyle::floating();
-        style.bar_width = 5.0;
-        style.floating_width = 3.0;
-        style.floating_allocated_width = 0.0;
-        style.dormant_handle_opacity = 0.2;
-        style.active_handle_opacity = 0.5;
-        style.interact_handle_opacity = 0.8;
-        ui.spacing_mut().scroll = style;
-        ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-        ScrollArea::vertical()
-            .id_salt(id)
-            .max_height(320.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_width(150.0);
-                ui.add_space(4.0);
-                add(ui);
-                ui.add_space(4.0);
-            });
-    });
+/// 級聯選單的一欄：固定外框 + 標題 + 明顯捲軸，全部限制在 `rect` 內。
+fn picker_list_column(
+    ui: &mut Ui,
+    id: &'static str,
+    rect: Rect,
+    title: &str,
+    add: impl FnOnce(&mut Ui),
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), SET_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1a)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(rect.min.x + 12.0, rect.min.y + 15.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::bold(12.0),
+        SET_MUTED,
+    );
+    painter.hline(
+        (rect.min.x + 1.0)..=(rect.max.x - 1.0),
+        rect.min.y + 30.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)),
+    );
+
+    let list_rect = Rect::from_min_max(
+        pos2(rect.min.x, rect.min.y + 30.0),
+        pos2(rect.max.x, rect.max.y - 2.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let mut style = egui::style::ScrollStyle::floating();
+    style.floating = false;
+    style.bar_width = 6.0;
+    style.dormant_handle_opacity = 0.4;
+    style.active_handle_opacity = 0.65;
+    style.interact_handle_opacity = 0.9;
+    child.spacing_mut().scroll = style;
+    child.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+    ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(list_rect.height())
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(&mut child, |ui| {
+            let w = (list_rect.width() - 14.0).max(40.0);
+            ui.set_width(w);
+            ui.add_space(3.0);
+            add(ui);
+            ui.add_space(3.0);
+        });
 }
 
-/// 級聯選單的一列（`open` 展開中、`current` 目前值以強調色標示）。
-fn picker_item(ui: &mut Ui, text: &str, open: bool, current: bool, trailing: Option<&str>) -> bool {
+fn picker_hint(ui: &mut Ui, text: &str) {
+    ui.add_space(14.0);
+    let hint_w = (ui.available_width() - 12.0).max(40.0);
+    ui.add_sized(
+        Vec2::new(hint_w, 40.0),
+        egui::Label::new(RichText::new(text).font(theme::body(12.0)).color(SET_HINT)).wrap(),
+    );
+}
+
+/// 級聯選單的一列：`open` 為目前瀏覽路徑（淡色底＋粗體），`current` 為已選定值（右側綠點標記）。
+fn picker_item(
+    ui: &mut Ui,
+    text: &str,
+    open: bool,
+    current: bool,
+    trailing: Option<&str>,
+    scroll_to: bool,
+) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    let painter = ui.painter().with_clip_rect(rect);
+    if scroll_to {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+    let painter = ui.painter();
     let bg = Rect::from_min_max(
-        pos2(rect.min.x + 4.0, rect.min.y + 1.0),
-        pos2(rect.max.x - 4.0, rect.max.y - 1.0),
+        pos2(rect.min.x + 2.0, rect.min.y + 1.0),
+        pos2(rect.max.x - 2.0, rect.max.y - 1.0),
     );
     if open {
         painter.rect_filled(
             bg,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x1a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c),
         );
     } else if response.hovered() {
         painter.rect_filled(
             bg,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e),
         );
     }
-    let font = if current {
-        theme::bold(14.0)
+    let font = if open || current {
+        theme::bold(13.5)
     } else {
-        theme::body(14.0)
+        theme::body(13.5)
     };
-    let color = if current { SET_ACCENT } else { SET_TEXT };
-    let right = if let Some(trailing) = trailing {
+    let mut right = bg.max.x - 8.0;
+    if current {
+        painter.circle_filled(pos2(right - 3.0, rect.center().y), 3.0, SET_ACCENT);
+        right -= 12.0;
+    }
+    if let Some(trailing) = trailing {
         let trailing_font = theme::body(11.0);
+        let tw = painter
+            .layout_no_wrap(trailing.to_string(), trailing_font.clone(), SET_HINT)
+            .size()
+            .x;
         painter.text(
-            pos2(bg.max.x - 8.0, rect.center().y),
+            pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,
             trailing,
-            trailing_font.clone(),
+            trailing_font,
             SET_HINT,
         );
-        bg.max.x
-            - 8.0
-            - painter
-                .layout_no_wrap(trailing.to_string(), trailing_font, SET_HINT)
-                .size()
-                .x
-            - 6.0
-    } else {
-        bg.max.x - 8.0
-    };
-    let shown = truncate_to_width(&painter, text, &font, (right - bg.min.x - 8.0).max(0.0));
+        right -= tw + 6.0;
+    }
+    let shown = truncate_to_width(&painter, text, &font, (right - bg.min.x - 10.0).max(0.0));
     painter.text(
-        pos2(bg.min.x + 8.0, rect.center().y),
+        pos2(bg.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         shown,
         font,
-        color,
+        SET_TEXT,
     );
     let clicked = response.clicked();
     let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -5136,7 +5328,7 @@ fn audio_row(
 }
 
 /// 右緣地震報告抽屜的一列：最新一筆用大字卡（featured），其餘用精簡卡。
-/// hover 時顯示「報告／檢知、重播、定位」動作按鈕。
+/// hover 時顯示「報告、重播／停止、看震央」動作按鈕。
 fn report_drawer_item(
     ui: &mut Ui,
     item: &ReportListItem,
@@ -5147,7 +5339,7 @@ fn report_drawer_item(
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
-    let height = if featured { 108.0 } else { 60.0 };
+    let height = if featured { 110.0 } else { 60.0 };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
     let radius = CornerRadius::same(12);
@@ -5171,7 +5363,7 @@ fn report_drawer_item(
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
 
     if featured {
-        let badge_side = 64.0;
+        let badge_side = 62.0;
         let badge = Rect::from_min_size(
             pos2(rect.min.x + 12.0, rect.min.y + 10.0),
             Vec2::splat(badge_side),
@@ -5189,10 +5381,10 @@ fn report_drawer_item(
             theme::intensity_text_color(level),
         );
         painter.text(
-            pos2(badge.center().x, rect.max.y - 12.0),
+            pos2(badge.center().x, rect.max.y - 13.0),
             Align2::CENTER_CENTER,
             "觀測最大震度",
-            theme::body(10.0),
+            theme::body(10.5),
             theme::fade(theme::TEXT, 0.55),
         );
 
@@ -5296,20 +5488,22 @@ fn report_drawer_item(
             radius,
             Color32::from_rgba_unmultiplied(0x29, 0x29, 0x29, 0xc4),
         );
-        let labels: [(&str, ReportRowAction); 3] = [
-            (
-                if item.trem.is_some() {
-                    "檢知"
-                } else {
-                    "報告"
-                },
-                ReportRowAction::Web,
-            ),
+        let labels: [(&str, ReportRowAction, &str); 3] = [
+            ("報告", ReportRowAction::Web, "在瀏覽器開啟報告頁面"),
             (
                 if replaying { "停止" } else { "重播" },
                 ReportRowAction::Replay,
+                if replaying {
+                    "停止這筆報告的重播"
+                } else {
+                    "重播這筆地震的預警與波前過程"
+                },
             ),
-            ("定位", ReportRowAction::Locate),
+            (
+                "看震央",
+                ReportRowAction::Locate,
+                "把這筆報告的震央與鄉鎮震度移到畫面中央",
+            ),
         ];
         let btn_h = 28.0;
         let gap = 6.0;
@@ -5317,7 +5511,7 @@ fn report_drawer_item(
         let total_w = (rect.width() - pad * 2.0).max(0.0);
         let btn_w = ((total_w - gap * 2.0) / 3.0).max(0.0);
         let y = rect.center().y - btn_h / 2.0;
-        for (index, (label, kind)) in labels.iter().enumerate() {
+        for (index, (label, kind, tip)) in labels.iter().enumerate() {
             let x = rect.min.x + pad + index as f32 * (btn_w + gap);
             let btn_rect = Rect::from_min_size(pos2(x, y), Vec2::new(btn_w, btn_h));
             let btn_id = ui.make_persistent_id(("report-action", &item.id, index));
@@ -5340,6 +5534,9 @@ fn report_drawer_item(
             if btn_resp.clicked() {
                 action = Some(*kind);
             }
+            let _ = btn_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(*tip);
         }
     }
 
