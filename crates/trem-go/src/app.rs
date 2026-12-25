@@ -143,9 +143,6 @@ struct ReplayUi {
 struct Station {
     id: String,
     plane: Vec2,
-    /// 經緯度 —— 算最近地震與所屬偵測框用。
-    lat: f64,
-    lon: f64,
     /// 測站落在哪個偵測框。
     box_id: Option<u32>,
     /// 鄉鎮代碼（`region.json` 的 code）。
@@ -912,8 +909,6 @@ impl TremGo {
             .map(|record| Station {
                 id: record.id,
                 plane: project(record.lon, record.lat),
-                lat: record.lat,
-                lon: record.lon,
                 box_id: boxes::box_of(record.lon, record.lat),
                 code: record.code,
                 working: record.work == 1,
@@ -4887,7 +4882,7 @@ fn settings_row_split(
     settings_row(ui, divider, |ui| {
         let width = ui.available_width();
         // 左側文字欄寬度：先幫右側控制項預留空間，這樣列高在配置前就能算準。
-        let control_reserve = (width * 0.44).min(240.0).max(90.0);
+        let control_reserve = (width * 0.44).clamp(90.0, 240.0);
         let text_w = (width - control_reserve - 24.0).max(80.0);
         let label_font = theme::bold(14.0);
         let hint_font = theme::body(12.5);
@@ -5290,7 +5285,7 @@ fn picker_item(
         );
         right -= tw + 6.0;
     }
-    let shown = truncate_to_width(&painter, text, &font, (right - bg.min.x - 10.0).max(0.0));
+    let shown = truncate_to_width(painter, text, &font, (right - bg.min.x - 10.0).max(0.0));
     painter.text(
         pos2(bg.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
