@@ -43,7 +43,6 @@ const EEW_BODY_HEIGHT: f32 = 108.0;
 /// 右側島狀欄（報告與即時地動資料）的寬度，與左側 EEW 卡相同寬度並排。
 const REPORT_DRAWER_WIDTH: f32 = SIDE_WIDTH;
 /// 報告收合時的小箭頭按鈕邊長。
-const REPORT_TOGGLE_SIZE: f32 = 32.0;
 /// 「即時地動資料」島卡的高度。
 const STATION_CARD_H: f32 = 114.0;
 /// 自動對焦的最大縮放（避免小震剛發生時放大過頭）。
@@ -1581,6 +1580,11 @@ impl TremGo {
             return;
         };
         if let Some(report) = detail {
+            // 圓角正方形震度標記；小震度先畫、大震度後畫疊在上面（對齊 TREM-Lite symbol-sort-key）。
+            let side = (16.0 + self.view.zoom * 0.012).clamp(24.0, 32.0);
+            let radius = CornerRadius::same(5);
+            let font_size = (side * 0.6).clamp(14.5, 18.0);
+            let mut marks: Vec<(u8, Pos2)> = Vec::new();
             for city in report.list.values() {
                 for town in city.town.values() {
                     if town.int == 0 {
@@ -1590,17 +1594,26 @@ impl TremGo {
                     if !rect.contains(center) {
                         continue;
                     }
-                    let level = town.int.min(9);
-                    painter.circle_filled(center, 8.0, theme::INTENSITY[level as usize]);
-                    painter.circle_stroke(center, 8.0, Stroke::new(2.0, theme::TEXT));
-                    painter.text(
-                        center,
-                        Align2::CENTER_CENTER,
-                        theme::intensity_label(level),
-                        theme::bold(13.0),
-                        theme::intensity_text_color(level),
-                    );
+                    marks.push((town.int.min(9), center));
                 }
+            }
+            marks.sort_by_key(|(level, _)| *level);
+            for (level, center) in marks {
+                let badge = Rect::from_center_size(center, Vec2::splat(side));
+                painter.rect_filled(badge, radius, theme::INTENSITY[level as usize]);
+                painter.rect_stroke(
+                    badge,
+                    radius,
+                    Stroke::new(1.8, theme::TEXT),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    theme::intensity_label(level),
+                    theme::bold(font_size),
+                    theme::intensity_text_color(level),
+                );
             }
         }
         wavefront::paint_cross_at(
@@ -1928,8 +1941,7 @@ impl TremGo {
             });
     }
 
-    /// 右側浮動面板 —— 放在地震報告抽屜左邊，不與抽屜重疊。
-    /// 右側島狀欄：狀態與事件卡 → 近期地震報告（可收合成單一箭頭鈕）→ 即時地動資料。
+    /// 右側島狀欄：狀態與事件卡 → 地震報告（預覽 3 筆／展開清單）→ 即時地動資料。
     ///
     /// 所有卡片都是獨立圓角島卡直接浮在地圖上，中間沒有包一層大底板；報告清單
     /// 背景透明，卡片之間直接透出地圖。
@@ -1976,149 +1988,113 @@ impl TremGo {
                 // 1) 狀態與地震事件卡。
                 self.right_event_cards(&mut col);
 
-                // 2) 地震報告：展開時是標題列 + 無底板的浮動卡片清單；收合時只有一顆箭頭鈕。
-                if self.reports_expanded {
-                    let (bar, _) = col.allocate_exact_size(Vec2::new(col_w, 36.0), Sense::hover());
+                // 2) 地震報告：永遠顯示「地震報告」標題列與右側角括號箭頭（<／>）。
+                //    預設預覽最近 3 筆卡片；點標題列或箭頭展開完整捲動清單。
+                //    卡片直接浮在地圖上，沒有大底板，標題列不顯示筆數。
+                let (bar, bar_resp) =
+                    col.allocate_exact_size(Vec2::new(col_w, 36.0), Sense::click());
+                let bar_bg = if bar_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 245)
+                } else {
+                    Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240)
+                };
+                col.painter()
+                    .rect_filled(bar, CornerRadius::same(10), bar_bg);
+                col.painter().rect_stroke(
+                    bar,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)),
+                    egui::StrokeKind::Inside,
+                );
+                col.painter().text(
+                    pos2(bar.min.x + 14.0, bar.center().y),
+                    Align2::LEFT_CENTER,
+                    "地震報告",
+                    theme::bold(14.0),
+                    theme::TEXT,
+                );
+                let chevron_center = pos2(bar.max.x - 20.0, bar.center().y);
+                let (chev_dir, chev_tip) = if self.reports_expanded {
+                    (ChevronDir::Right, "收合地震報告")
+                } else {
+                    (ChevronDir::Left, "展開地震報告")
+                };
+                let arrow_color = if bar_resp.hovered() {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                };
+                paint_chevron(col.painter(), chevron_center, 14.0, chev_dir, arrow_color);
+                if bar_resp.clicked() {
+                    toggle = true;
+                }
+                let _ = bar_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(chev_tip);
+
+                if items.is_empty() {
+                    let (empty, _) =
+                        col.allocate_exact_size(Vec2::new(col_w, 52.0), Sense::hover());
                     col.painter().rect_filled(
-                        bar,
-                        CornerRadius::same(10),
-                        Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240),
-                    );
-                    col.painter().rect_stroke(
-                        bar,
-                        CornerRadius::same(10),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)),
-                        egui::StrokeKind::Inside,
+                        empty,
+                        CornerRadius::same(12),
+                        Color32::from_rgb(0x29, 0x29, 0x29),
                     );
                     col.painter().text(
-                        pos2(bar.min.x + 12.0, bar.center().y),
-                        Align2::LEFT_CENTER,
-                        "近期地震報告",
-                        theme::bold(14.0),
-                        theme::TEXT,
+                        empty.center(),
+                        Align2::CENTER_CENTER,
+                        "載入地震報告中…",
+                        theme::body(13.0),
+                        theme::MUTED,
                     );
-
-                    let btn_rect = Rect::from_center_size(
-                        pos2(bar.max.x - 21.0, bar.center().y),
-                        Vec2::splat(26.0),
-                    );
-                    let tid = col.make_persistent_id("reports-toggle");
-                    let c_resp = col.interact(btn_rect, tid, Sense::click());
-                    if c_resp.hovered() {
-                        col.painter().rect_filled(
-                            btn_rect,
-                            CornerRadius::same(7),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 0x14),
-                        );
-                    }
-                    let arrow_color = if c_resp.hovered() {
-                        theme::TEXT
-                    } else {
-                        theme::MUTED
-                    };
-                    paint_chevron(
-                        col.painter(),
-                        btn_rect.center(),
-                        12.0,
-                        ChevronDir::Right,
-                        arrow_color,
-                    );
-                    if c_resp.clicked() {
-                        toggle = true;
-                    }
-                    let _ = c_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("收合地震報告");
-
-                    if items.is_empty() {
-                        let (empty, _) =
-                            col.allocate_exact_size(Vec2::new(col_w - 6.0, 52.0), Sense::hover());
-                        col.painter().rect_filled(
-                            empty,
-                            CornerRadius::same(12),
-                            Color32::from_rgb(0x29, 0x29, 0x29),
-                        );
-                        col.painter().text(
-                            empty.center(),
-                            Align2::CENTER_CENTER,
-                            "載入地震報告中…",
-                            theme::body(13.0),
-                            theme::MUTED,
-                        );
-                    } else {
-                        let max_scroll_h =
-                            (col.available_height() - STATION_CARD_H - 14.0).max(100.0);
-                        col.scope(|ui| {
-                            let mut style = egui::style::ScrollStyle::floating();
-                            style.bar_width = 6.0;
-                            style.floating_width = 4.0;
-                            style.floating_allocated_width = 0.0;
-                            style.dormant_handle_opacity = 0.2;
-                            style.active_handle_opacity = 0.5;
-                            style.interact_handle_opacity = 0.9;
-                            ui.spacing_mut().scroll = style;
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ScrollArea::vertical()
-                                .id_salt("reports-island-scroll")
-                                .max_height(max_scroll_h)
-                                .auto_shrink([false, true])
-                                .animated(true)
-                                .wheel_scroll_multiplier(Vec2::new(1.0, 2.4))
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                                )
-                                .show(ui, |ui| {
-                                    ui.set_width(col_w - 6.0);
-                                    for (index, item) in items.iter().enumerate() {
-                                        let replaying =
-                                            replay_id.as_deref() == Some(item.id.as_str());
-                                        let selected = self.selected_report.as_deref()
-                                            == Some(item.id.as_str());
-                                        let featured = index == 0 && self.shake.is_none();
-                                        if let Some(kind) = report_drawer_item(
-                                            ui, item, featured, selected, replaying, now,
-                                        ) {
-                                            action = Some((item.id.clone(), kind));
-                                        }
+                } else if self.reports_expanded {
+                    let max_scroll_h = (col.available_height() - STATION_CARD_H - 16.0).max(100.0);
+                    col.scope(|ui| {
+                        let mut style = egui::style::ScrollStyle::floating();
+                        style.bar_width = 6.0;
+                        style.floating_width = 4.0;
+                        style.floating_allocated_width = 0.0;
+                        style.dormant_handle_opacity = 0.0;
+                        style.active_handle_opacity = 0.5;
+                        style.interact_handle_opacity = 0.9;
+                        ui.spacing_mut().scroll = style;
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ScrollArea::vertical()
+                            .id_salt("reports-island-scroll")
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .animated(true)
+                            .wheel_scroll_multiplier(Vec2::new(1.0, 2.4))
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.set_width(col_w);
+                                for (index, item) in items.iter().enumerate() {
+                                    let replaying = replay_id.as_deref() == Some(item.id.as_str());
+                                    let selected =
+                                        self.selected_report.as_deref() == Some(item.id.as_str());
+                                    let featured = index == 0 && self.shake.is_none();
+                                    if let Some(kind) = report_drawer_item(
+                                        ui, item, featured, selected, replaying, now,
+                                    ) {
+                                        action = Some((item.id.clone(), kind));
                                     }
-                                });
-                        });
-                    }
+                                }
+                            });
+                    });
                 } else {
-                    let (row, _) = col
-                        .allocate_exact_size(Vec2::new(col_w, REPORT_TOGGLE_SIZE), Sense::hover());
-                    let btn_rect = Rect::from_min_size(
-                        pos2(row.max.x - REPORT_TOGGLE_SIZE, row.min.y),
-                        Vec2::splat(REPORT_TOGGLE_SIZE),
-                    );
-                    let tid = col.make_persistent_id("reports-toggle");
-                    let c_resp = col.interact(btn_rect, tid, Sense::click());
-                    let fill = if c_resp.hovered() {
-                        Color32::from_rgb(0x3a, 0x3a, 0x3e)
-                    } else {
-                        Color32::from_rgb(0x2e, 0x2e, 0x2e)
-                    };
-                    col.painter()
-                        .rect_filled(btn_rect, CornerRadius::same(9), fill);
-                    col.painter().rect_stroke(
-                        btn_rect,
-                        CornerRadius::same(9),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22)),
-                        egui::StrokeKind::Inside,
-                    );
-                    paint_chevron(
-                        col.painter(),
-                        btn_rect.center(),
-                        13.0,
-                        ChevronDir::Left,
-                        theme::TEXT,
-                    );
-                    if c_resp.clicked() {
-                        toggle = true;
+                    // 預覽：直接排最近 3 筆（第一筆大卡片，其餘精簡卡），間距沿用右欄統一的 8px。
+                    for (index, item) in items.iter().take(3).enumerate() {
+                        let replaying = replay_id.as_deref() == Some(item.id.as_str());
+                        let selected = self.selected_report.as_deref() == Some(item.id.as_str());
+                        let featured = index == 0 && self.shake.is_none();
+                        if let Some(kind) =
+                            report_drawer_item(&mut col, item, featured, selected, replaying, now)
+                        {
+                            action = Some((item.id.clone(), kind));
+                        }
                     }
-                    let _ = c_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("展開地震報告");
                 }
 
                 // 3) 即時地動資料島 —— 固定顯示「我的測站」。
@@ -5092,8 +5068,8 @@ fn audio_row(
 }
 
 /// 右緣地震報告島的一列：最新一筆用大字卡（featured），其餘用精簡卡。
-/// hover 時只顯示「報告、重播／停止」兩顆鈕（對齊 TREM-Lite）；
-/// 點卡片本體把這筆報告放到地圖上看，再點一次或小房子還原。
+/// 平時整張卡片都可點（不疊 hover 按鈕，避免誤觸報告／重播）；
+/// 被選取顯示在地圖上的卡片下方會多出「報告／重播」動作列。
 fn report_drawer_item(
     ui: &mut Ui,
     item: &ReportListItem,
@@ -5104,12 +5080,15 @@ fn report_drawer_item(
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
-    let height = if featured { 110.0 } else { 60.0 };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let body_h = if featured { 110.0 } else { 60.0 };
+    let footer_h = if selected { 38.0 } else { 0.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::click());
+    let body = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + body_h));
     let painter = ui.painter().with_clip_rect(rect);
     let radius = CornerRadius::same(12);
     let fill = if selected {
-        Color32::from_rgb(0x3a, 0x3a, 0x3e)
+        Color32::from_rgb(0x32, 0x32, 0x36)
     } else {
         Color32::from_rgb(0x29, 0x29, 0x29)
     };
@@ -5130,7 +5109,7 @@ fn report_drawer_item(
     if featured {
         let badge_side = 62.0;
         let badge = Rect::from_min_size(
-            pos2(rect.min.x + 12.0, rect.min.y + 10.0),
+            pos2(body.min.x + 12.0, body.min.y + 10.0),
             Vec2::splat(badge_side),
         );
         painter.rect_filled(
@@ -5146,7 +5125,7 @@ fn report_drawer_item(
             theme::intensity_text_color(level),
         );
         painter.text(
-            pos2(badge.center().x, rect.max.y - 13.0),
+            pos2(badge.center().x, body.max.y - 13.0),
             Align2::CENTER_CENTER,
             "觀測最大震度",
             theme::body(10.5),
@@ -5154,33 +5133,33 @@ fn report_drawer_item(
         );
 
         let left = badge.max.x + 12.0;
-        let right = rect.max.x - 12.0;
+        let right = body.max.x - 12.0;
         let max_w = (right - left).max(0.0);
         let loc_font = theme::bold(18.0);
         let loc = truncate_to_width(&painter, item.loc.as_str(), &loc_font, max_w);
         painter.text(
-            pos2(left, rect.min.y + 26.0),
+            pos2(left, body.min.y + 26.0),
             Align2::LEFT_CENTER,
             loc,
             loc_font,
             theme::TEXT,
         );
         painter.text(
-            pos2(left, rect.min.y + 48.0),
+            pos2(left, body.min.y + 48.0),
             Align2::LEFT_CENTER,
             clock::format_short(item.time),
             theme::body(12.0),
             theme::MUTED,
         );
         painter.text(
-            pos2(left, rect.max.y - 22.0),
+            pos2(left, body.max.y - 22.0),
             Align2::LEFT_CENTER,
             format!("M{:.1}", item.mag),
             theme::bold(20.0),
             theme::TEXT,
         );
         painter.text(
-            pos2(right, rect.max.y - 22.0),
+            pos2(right, body.max.y - 22.0),
             Align2::RIGHT_CENTER,
             format!("深度 {:.1} km", item.depth),
             theme::body(12.0),
@@ -5189,7 +5168,7 @@ fn report_drawer_item(
     } else {
         let badge_side = 44.0;
         let badge = Rect::from_center_size(
-            pos2(rect.min.x + 12.0 + badge_side / 2.0, rect.center().y),
+            pos2(body.min.x + 12.0 + badge_side / 2.0, body.center().y),
             Vec2::splat(badge_side),
         );
         painter.rect_filled(
@@ -5204,7 +5183,7 @@ fn report_drawer_item(
             theme::bold(22.0),
             theme::intensity_text_color(level),
         );
-        let right = rect.max.x - 10.0;
+        let right = body.max.x - 10.0;
         let mag_font = theme::bold(15.0);
         let mag_text = format!("M{:.1}", item.mag);
         let mag_w = painter
@@ -5212,7 +5191,7 @@ fn report_drawer_item(
             .size()
             .x;
         painter.text(
-            pos2(right, rect.center().y),
+            pos2(right, body.center().y),
             Align2::RIGHT_CENTER,
             mag_text,
             mag_font,
@@ -5223,7 +5202,7 @@ fn report_drawer_item(
         let loc_font = theme::bold(14.5);
         let loc = truncate_to_width(&painter, item.loc.as_str(), &loc_font, max_w);
         painter.text(
-            pos2(left, rect.center().y - 9.0),
+            pos2(left, body.center().y - 9.0),
             Align2::LEFT_CENTER,
             loc,
             loc_font,
@@ -5233,7 +5212,7 @@ fn report_drawer_item(
         let sub = format!("{} · {:.1} km", clock::format_short(item.time), item.depth);
         let sub = truncate_to_width(&painter, &sub, &sub_font, max_w);
         painter.text(
-            pos2(left, rect.center().y + 10.0),
+            pos2(left, body.center().y + 10.0),
             Align2::LEFT_CENTER,
             sub,
             sub_font,
@@ -5241,53 +5220,39 @@ fn report_drawer_item(
         );
     }
 
-    // hover 動作覆蓋層（對應 TREM-Lite `.legacy-report-actions`）。
-    let hovered = ui
-        .ctx()
-        .pointer_hover_pos()
-        .is_some_and(|pos| rect.contains(pos));
     let mut action: Option<ReportRowAction> = None;
-    let mut over_button = false;
-    if hovered {
-        painter.rect_filled(
-            rect,
-            radius,
-            Color32::from_rgba_unmultiplied(0x29, 0x29, 0x29, 0xc4),
+    if selected {
+        painter.hline(
+            (body.min.x + 1.0)..=(body.max.x - 1.0),
+            body.max.y,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x16)),
         );
-        let labels: [(&str, ReportRowAction, &str); 2] = [
-            ("報告", ReportRowAction::Web, "在瀏覽器開啟報告頁面"),
+        let labels: [(&str, ReportRowAction); 2] = [
+            ("報告", ReportRowAction::Web),
             (
-                if replaying { "停止" } else { "重播" },
+                if replaying { "停止重播" } else { "重播" },
                 ReportRowAction::Replay,
-                if replaying {
-                    "停止這筆報告的重播"
-                } else {
-                    "重播這筆地震的預警與波前過程"
-                },
             ),
         ];
-        let btn_h = 28.0;
+        let btn_h = 26.0;
         let gap = 8.0;
         let pad = 12.0;
-        let total_w = (rect.width() - pad * 2.0).max(0.0);
+        let total_w = (body.width() - pad * 2.0).max(0.0);
         let btn_w = ((total_w - gap) / 2.0).max(0.0);
-        let y = rect.center().y - btn_h / 2.0;
-        for (index, (label, kind, tip)) in labels.iter().enumerate() {
-            let x = rect.min.x + pad + index as f32 * (btn_w + gap);
+        let y = body.max.y + (footer_h - btn_h) * 0.5;
+        for (index, (label, kind)) in labels.iter().enumerate() {
+            let x = body.min.x + pad + index as f32 * (btn_w + gap);
             let btn_rect = Rect::from_min_size(pos2(x, y), Vec2::new(btn_w, btn_h));
             let btn_id = ui.make_persistent_id(("report-action", &item.id, index));
             let btn_resp = ui.interact(btn_rect, btn_id, Sense::click());
-            if btn_resp.hovered() {
-                over_button = true;
-            }
             let btn_fill = if btn_resp.is_pointer_button_down_on() {
-                Color32::from_rgb(0x25, 0x24, 0x24)
+                Color32::from_rgb(0x22, 0x22, 0x24)
             } else if btn_resp.hovered() {
-                Color32::from_rgb(0x5c, 0x5c, 0x5c)
+                Color32::from_rgb(0x4c, 0x4c, 0x50)
             } else {
-                Color32::from_rgb(0x50, 0x50, 0x50)
+                Color32::from_rgb(0x3f, 0x3f, 0x44)
             };
-            painter.rect_filled(btn_rect, CornerRadius::same(6), btn_fill);
+            painter.rect_filled(btn_rect, CornerRadius::same(7), btn_fill);
             painter.text(
                 btn_rect.center(),
                 Align2::CENTER_CENTER,
@@ -5298,24 +5263,15 @@ fn report_drawer_item(
             if btn_resp.clicked() {
                 action = Some(*kind);
             }
-            let _ = btn_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(*tip);
+            let _ = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
     }
 
     if action.is_none() && response.clicked() {
         action = Some(ReportRowAction::Map);
     }
-    if action.is_none() && !over_button {
-        let tip = if selected {
-            "正在地圖上顯示這筆報告；再點卡片、雙擊地圖或按小房子還原"
-        } else {
-            "點一下把這筆報告的震央與鄉鎮震度分布顯示到地圖上"
-        };
-        let _ = response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip);
+    if action.is_none() {
+        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     action
 }
