@@ -27,7 +27,7 @@ use egui::{
 use std::collections::HashMap;
 use trem_core::client::Event;
 use trem_core::intensity::level_from_float;
-use trem_core::model::{CityIntensity, Report, ReportListItem, RtsStationRaw, StationRecord};
+use trem_core::model::{Report, ReportListItem, RtsStationRaw, StationRecord};
 use trem_core::replay::{self, ReplayClock};
 use trem_core::report;
 use trem_core::shake::{parse as parse_shake, ShakeReport};
@@ -272,11 +272,10 @@ struct SettingsUi {
     toast: Option<(String, u64)>,
 }
 
-/// 報告列 hover 動作。
+/// 報告列動作：hover 按鈕（報告網頁、重播）或點卡片本體（放到地圖上看／還原）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportRowAction {
-    OpenDetail,
-    Locate,
+    Map,
     Replay,
     Web,
 }
@@ -363,8 +362,6 @@ pub struct TremGo {
     last_event_ms: u64,
     /// 地震報告抽屜是否展開（false 時縮成右緣小把手）。
     reports_expanded: bool,
-    /// 上次按「複製」的時間（毫秒）—— 短暫顯示「已複製」。
-    copied_at: Option<u64>,
     /// 設定視窗。
     settings: SettingsUi,
     /// 使用者手動拖曳或縮放地圖後，暫停自動對焦（按小房子或雙擊解除）。
@@ -381,8 +378,8 @@ pub struct TremGo {
     rts_was_alert: bool,
     /// 由登入啟動項目進入且需先隱藏主視窗。
     initial_hidden_pending: bool,
-    /// 獨立明細浮動視窗正在顯示的報告編號。
-    report_window: Option<String>,
+    /// 手動選了報告上圖但明細還沒回來 —— 明細到後再補一次包含鄉鎮點的對焦。
+    report_fit_pending: bool,
     /// 最近請求過明細的報告與請求時間（避免每幀重複抓同一筆）。
     requested_reports: HashMap<String, u64>,
     /// 閒置模式上次自動對焦過的報告編號。
@@ -461,7 +458,6 @@ impl TremGo {
             update_state: UpdateState::Idle,
             last_event_ms: clock::now_millis(),
             reports_expanded: false,
-            copied_at: None,
             settings: SettingsUi::default(),
             focus_locked: false,
             focus_target: None,
@@ -470,7 +466,7 @@ impl TremGo {
             last_rts_alert_ms: 0,
             rts_was_alert: false,
             initial_hidden_pending: initial_hidden,
-            report_window: None,
+            report_fit_pending: false,
             requested_reports: HashMap::new(),
             focused_report: None,
         })
@@ -513,10 +509,12 @@ impl TremGo {
         Some(format!("{}:{loaded}", row.id))
     }
 
-    /// 讓臺灣本島塞進畫面，並解除手動鎖定、恢復自動對焦。
+    /// 讓臺灣本島塞進畫面，清除手動選取的報告、解除手動鎖定並恢復自動對焦。
     fn fit_taiwan(&mut self) {
         self.focus_locked = false;
         self.focus_target = None;
+        self.selected_report = None;
+        self.report_fit_pending = false;
         self.focusing_event = false;
         self.focus_event_key.clear();
         self.focused_report = self.idle_report_focus_key();
@@ -632,7 +630,25 @@ impl TremGo {
             self.window_visible = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        if !self.config.behavior.focus_map_when_eew || self.focus_locked {
+        if self.focus_locked {
+            // 手動檢視報告時鎖住視角，但仍讓這次點選產生的 focus_target 平滑跑完；
+            // 使用者一拖地圖或滾輪縮放（handle_map_input 會清 focus_target）就立即交還控制權。
+            if self.report_fit_pending {
+                if let Some(id) = self.selected_report.as_deref() {
+                    if let Some((bounds, true)) = self.report_focus_bounds(id) {
+                        self.report_fit_pending = false;
+                        self.focus_target = self.fit_target(bounds, 56.0);
+                    }
+                } else {
+                    self.report_fit_pending = false;
+                }
+            }
+            self.focus_event_key.clear();
+            self.focusing_event = false;
+            self.step_focus_target(ctx);
+            return;
+        }
+        if !self.config.behavior.focus_map_when_eew {
             self.focus_target = None;
             self.focus_event_key.clear();
             self.focusing_event = false;
@@ -671,6 +687,11 @@ impl TremGo {
             }
         }
 
+        self.step_focus_target(ctx);
+    }
+
+    /// 把視角往 `focus_target` 平滑推進一幀（不受 `focus_locked` 影響，拖曳／縮放會把 target 清掉）。
+    fn step_focus_target(&mut self, ctx: &egui::Context) {
         if let Some((target_center, target_zoom)) = self.focus_target {
             let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.1);
             let factor = 1.0 - (-dt * 7.0_f32).exp();
@@ -971,33 +992,37 @@ impl TremGo {
         self.feed.fetch_report(id.to_string());
     }
 
-    /// 使用者按「看震央」：把地圖移到指定報告並暫停自動對焦（按小房子恢復）。
-    fn focus_on_report(&mut self, id: &str) {
+    /// 點報告卡片：把這筆報告的震央與鄉鎮震度點放到地圖上，並平滑移動視角過去檢視。
+    fn show_report_on_map(&mut self, id: &str) {
         self.selected_report = Some(id.to_string());
         self.request_report_detail(id);
-        let Some(row) = self.reports.iter().find(|item| item.id == id) else {
+        let Some((bounds, includes_detail)) = self.report_focus_bounds(id) else {
             return;
         };
+        self.focus_locked = true;
+        self.focus_event_key.clear();
+        self.focus_target = self.fit_target(bounds, 56.0);
+        self.report_fit_pending = !includes_detail;
+    }
+
+    /// 報告檢視用的範圍與「是否已包含明細鄉鎮點」旗標；回傳 None 表示列表裡找不到該報告。
+    fn report_focus_bounds(&self, id: &str) -> Option<(Rect, bool)> {
+        let row = self.reports.iter().find(|item| item.id == id)?;
         let point = project(row.lon, row.lat).to_pos2();
-        let mut bounds = Rect::from_min_max(point, point);
+        let mut rect = Rect::from_min_max(point, point);
+        let mut includes_detail = false;
         if let Some(detail) = self.report_details.get(id) {
+            includes_detail = true;
             for city in detail.list.values() {
                 for town in city.town.values() {
                     if town.int > 0 {
                         let p = project(town.lon, town.lat).to_pos2();
-                        bounds = bounds.union(Rect::from_min_max(p, p));
+                        rect = rect.union(Rect::from_min_max(p, p));
                     }
                 }
             }
         }
-        let bounds = expand_bounds(bounds, 0.25);
-        if self.map_rect.width() > 0.0 && self.map_rect.height() > 0.0 {
-            self.view
-                .fit(bounds, self.map_rect, self.map_visible_rect(), 56.0);
-        }
-        self.focus_locked = true;
-        self.focus_target = None;
-        self.focus_event_key.clear();
+        Some((expand_bounds(rect, 0.2), includes_detail))
     }
 
     /// 目前佔據地圖的報告清單列（TREM-Lite `showReportPoint` 的顯示條件）。
@@ -1460,6 +1485,7 @@ impl TremGo {
             self.view.pan(response.drag_delta());
             self.focus_locked = true;
             self.focus_target = None;
+            self.report_fit_pending = false;
         }
 
         let (scroll, zoom) = ui
@@ -1470,10 +1496,12 @@ impl TremGo {
                 self.view.zoom_at(zoom, anchor, rect);
                 self.focus_locked = true;
                 self.focus_target = None;
+                self.report_fit_pending = false;
             } else if scroll.y != 0.0 {
                 self.view.zoom_at((scroll.y * 0.004).exp2(), anchor, rect);
                 self.focus_locked = true;
                 self.focus_target = None;
+                self.report_fit_pending = false;
             }
         }
 
@@ -2102,12 +2130,13 @@ impl TremGo {
         }
         if let Some((id, kind)) = action {
             match kind {
-                ReportRowAction::OpenDetail => {
-                    self.selected_report = Some(id.clone());
-                    self.report_window = Some(id.clone());
-                    self.request_report_detail(&id);
+                ReportRowAction::Map => {
+                    if self.selected_report.as_deref() == Some(id.as_str()) {
+                        self.fit_taiwan();
+                    } else {
+                        self.show_report_on_map(&id);
+                    }
                 }
-                ReportRowAction::Locate => self.focus_on_report(&id),
                 ReportRowAction::Replay => self.toggle_replay(&id),
                 ReportRowAction::Web => {
                     if let Some(row) = self.reports.iter().find(|item| item.id == id) {
@@ -2298,200 +2327,6 @@ impl TremGo {
                 });
             });
         });
-    }
-
-    /// 地震報告明細 —— 可拖曳、可關閉的獨立浮動視窗（不推擠抽屜清單）。
-    fn report_detail_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.report_window.clone() else {
-            return;
-        };
-        self.request_report_detail(&id);
-        let Some(row) = self.reports.iter().find(|item| item.id == id).cloned() else {
-            self.report_window = None;
-            return;
-        };
-        let detail = self.report_details.get(&id);
-        let active = self
-            .replay
-            .as_ref()
-            .is_some_and(|replay| replay.report_id.as_deref() == Some(id.as_str()));
-        let level = row.int.or(row.trem).unwrap_or(0).min(9);
-        let (_, link_url) = report::web_url(&row.id, row.trem);
-        let mut open = true;
-        let mut toggle_replay = false;
-        let mut open_url: Option<String> = None;
-        let mut locate = false;
-        let mut copy = false;
-        let copied = self
-            .copied_at
-            .is_some_and(|at| self.now_ms().saturating_sub(at) < 1_500);
-        let summary = report_summary(&row, detail);
-        let max_h = (ctx.content_rect().height() - 80.0).max(240.0);
-        let default_pos = pos2(
-            (self.map_rect.center().x - 190.0).max(24.0),
-            (self.map_rect.center().y - 240.0).max(24.0),
-        );
-
-        egui::Window::new("地震報告")
-            .id(egui::Id::unique("report-detail-window"))
-            .open(&mut open)
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(380.0)
-            .max_height(max_h)
-            .default_pos(default_pos)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                let mut style = egui::style::ScrollStyle::floating();
-                style.bar_width = 6.0;
-                style.floating_width = 4.0;
-                style.floating_allocated_width = 0.0;
-                style.dormant_handle_opacity = 0.25;
-                ui.spacing_mut().scroll = style;
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui.set_width(352.0);
-
-                ui.label(
-                    RichText::new(row.id.as_str())
-                        .font(theme::body(12.0))
-                        .color(theme::MUTED),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    let replay_label = if active {
-                        "■ 停止重播"
-                    } else {
-                        "▶ 重播"
-                    };
-                    if pill_button(ui, replay_label).clicked() {
-                        toggle_replay = true;
-                    }
-                    if pill_button(ui, "報告").clicked() {
-                        open_url = Some(link_url.clone());
-                    }
-                    if pill_button(ui, "看震央").clicked() {
-                        locate = true;
-                    }
-                    if pill_button(ui, "複製").clicked() {
-                        copy = true;
-                    }
-                    if copied {
-                        ui.label(
-                            RichText::new("已複製")
-                                .font(theme::body(11.0))
-                                .color(theme::MUTED),
-                        );
-                    }
-                    if active {
-                        ui.label(
-                            RichText::new("重播中")
-                                .font(theme::body(11.0))
-                                .color(theme::EEW_WARN),
-                        );
-                    }
-                });
-
-                // 震度方塊與三行資訊（固定高度、長地名截斷）。
-                let width = ui.available_width();
-                let (info, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
-                let painter = ui.painter().with_clip_rect(info);
-                let badge = Rect::from_min_size(
-                    pos2(info.min.x, info.center().y - 27.0),
-                    Vec2::splat(54.0),
-                );
-                painter.rect_filled(badge, theme::RADIUS_BADGE, theme::INTENSITY[level as usize]);
-                painter.text(
-                    badge.center(),
-                    Align2::CENTER_CENTER,
-                    theme::intensity_label(level),
-                    theme::bold(28.0),
-                    theme::intensity_text_color(level),
-                );
-                let text_x = badge.max.x + 12.0;
-                let max_width = (info.max.x - text_x).max(0.0);
-                let loc_font = theme::bold(17.0);
-                let loc = truncate_to_width(&painter, row.loc.as_str(), &loc_font, max_width);
-                painter.text(
-                    pos2(text_x, info.min.y + 12.0),
-                    Align2::LEFT_CENTER,
-                    loc,
-                    loc_font,
-                    theme::TEXT,
-                );
-                painter.text(
-                    pos2(text_x, info.min.y + 34.0),
-                    Align2::LEFT_CENTER,
-                    format!("M{:.1} · 深度 {:.1} km", row.mag, row.depth),
-                    theme::body(12.5),
-                    theme::TEXT,
-                );
-                painter.text(
-                    pos2(text_x, info.min.y + 54.0),
-                    Align2::LEFT_CENTER,
-                    clock::format_millis(row.time),
-                    theme::body(11.5),
-                    theme::MUTED,
-                );
-
-                let Some(report) = detail else {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("正在載入各地震度明細…")
-                            .font(theme::body(12.0))
-                            .color(theme::MUTED),
-                    );
-                    return;
-                };
-                if let Some(trem) = report.trem {
-                    ui.label(
-                        RichText::new(format!(
-                            "TREM 最大震度 {}",
-                            theme::intensity_label(trem.min(9))
-                        ))
-                        .font(theme::body(12.0))
-                        .color(theme::MUTED),
-                    );
-                }
-                if report.list.is_empty() {
-                    ui.label(
-                        RichText::new("這筆報告沒有縣市震度資料")
-                            .font(theme::body(12.0))
-                            .color(theme::FAINT),
-                    );
-                    return;
-                }
-                ui.label(
-                    RichText::new("各縣市震度")
-                        .font(theme::bold(12.0))
-                        .color(theme::MUTED),
-                );
-                let mut counties: Vec<(&String, &CityIntensity)> = report.list.iter().collect();
-                counties.sort_by(|a, b| b.1.int.cmp(&a.1.int).then_with(|| a.0.cmp(b.0)));
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for (county, city) in counties {
-                        county_row(ui, county, city.int);
-                    }
-                });
-            });
-
-        if !open {
-            self.report_window = None;
-        }
-        if let Some(url) = open_url {
-            ctx.open_url(egui::OpenUrl::new_tab(url));
-        }
-        if copy {
-            ctx.copy_text(summary);
-            self.copied_at = Some(self.now_ms());
-        }
-        if locate {
-            self.focus_on_report(&id);
-        }
-        if toggle_replay {
-            self.toggle_replay(&id);
-        }
     }
 
     /// 設定裡選定的即時地動資料測站。
@@ -4029,7 +3864,6 @@ impl eframe::App for TremGo {
 
         let ctx = ui.ctx().clone();
         self.right_islands(&ctx);
-        self.report_detail_window(&ctx);
         self.top_left(&ctx);
         self.show_settings(&ctx);
         self.bottom_left(&ctx);
@@ -4561,39 +4395,6 @@ fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 報告「複製」按鈕的文字摘要。
-fn report_summary(row: &ReportListItem, detail: Option<&Report>) -> String {
-    let mut text = format!(
-        "地震報告 {}\n{}\n規模 M{:.1}　深度 {:.1} km\n{} 發震",
-        row.id,
-        row.loc,
-        row.mag,
-        row.depth,
-        clock::format_millis(row.time)
-    );
-    if let Some(report) = detail {
-        if let Some(trem) = report.trem {
-            text.push_str(&format!(
-                "\nTREM 最大震度 {}",
-                theme::intensity_label(trem.min(9))
-            ));
-        }
-        if !report.list.is_empty() {
-            let mut counties: Vec<(&String, &CityIntensity)> = report.list.iter().collect();
-            counties.sort_by(|a, b| b.1.int.cmp(&a.1.int).then_with(|| a.0.cmp(b.0)));
-            text.push_str("\n各地最大震度：");
-            for (county, city) in counties {
-                text.push_str(&format!(
-                    "\n{} {}",
-                    theme::intensity_label(city.int.min(9)),
-                    county
-                ));
-            }
-        }
-    }
-    text
-}
-
 /// 把文字截到指定寬度，超出時以「…」結尾。
 fn truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
     let full = painter
@@ -4625,40 +4426,6 @@ fn station_place(station: &Station) -> String {
         Some((county, town)) => format!("{county}{town}"),
         None => "未知測站".to_string(),
     }
-}
-
-/// 地震報告明細裡的一列縣市震度。
-fn county_row(ui: &mut Ui, county: &str, intensity: u8) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect);
-    let level = intensity.min(9);
-    let chip = Rect::from_min_size(
-        pos2(rect.min.x, rect.center().y - 11.0),
-        Vec2::new(36.0, 22.0),
-    );
-    painter.rect_filled(
-        chip,
-        CornerRadius::same(6),
-        theme::INTENSITY[level as usize],
-    );
-    painter.text(
-        chip.center(),
-        Align2::CENTER_CENTER,
-        theme::intensity_label(level),
-        theme::bold(13.0),
-        theme::intensity_text_color(level),
-    );
-    let font = theme::body(13.0);
-    let max_width = (rect.max.x - chip.max.x - 10.0).max(0.0);
-    let name = truncate_to_width(&painter, county, &font, max_width);
-    painter.text(
-        pos2(chip.max.x + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        font,
-        theme::TEXT,
-    );
 }
 
 /// 畫簡單的 logo —— 深色圓底加上藍色震波，與 assets/logo.svg 一致。
@@ -5324,8 +5091,9 @@ fn audio_row(
     changed
 }
 
-/// 右緣地震報告抽屜的一列：最新一筆用大字卡（featured），其餘用精簡卡。
-/// hover 時顯示「報告、重播／停止、看震央」動作按鈕。
+/// 右緣地震報告島的一列：最新一筆用大字卡（featured），其餘用精簡卡。
+/// hover 時只顯示「報告、重播／停止」兩顆鈕（對齊 TREM-Lite）；
+/// 點卡片本體把這筆報告放到地圖上看，再點一次或小房子還原。
 fn report_drawer_item(
     ui: &mut Ui,
     item: &ReportListItem,
@@ -5353,7 +5121,7 @@ fn report_drawer_item(
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22))
         }
     } else if selected {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x55))
+        Stroke::new(1.5, theme::WAVE_P)
     } else {
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22))
     };
@@ -5479,13 +5247,14 @@ fn report_drawer_item(
         .pointer_hover_pos()
         .is_some_and(|pos| rect.contains(pos));
     let mut action: Option<ReportRowAction> = None;
+    let mut over_button = false;
     if hovered {
         painter.rect_filled(
             rect,
             radius,
             Color32::from_rgba_unmultiplied(0x29, 0x29, 0x29, 0xc4),
         );
-        let labels: [(&str, ReportRowAction, &str); 3] = [
+        let labels: [(&str, ReportRowAction, &str); 2] = [
             ("報告", ReportRowAction::Web, "在瀏覽器開啟報告頁面"),
             (
                 if replaying { "停止" } else { "重播" },
@@ -5496,23 +5265,21 @@ fn report_drawer_item(
                     "重播這筆地震的預警與波前過程"
                 },
             ),
-            (
-                "看震央",
-                ReportRowAction::Locate,
-                "把這筆報告的震央與鄉鎮震度移到畫面中央",
-            ),
         ];
         let btn_h = 28.0;
-        let gap = 6.0;
-        let pad = 10.0;
+        let gap = 8.0;
+        let pad = 12.0;
         let total_w = (rect.width() - pad * 2.0).max(0.0);
-        let btn_w = ((total_w - gap * 2.0) / 3.0).max(0.0);
+        let btn_w = ((total_w - gap) / 2.0).max(0.0);
         let y = rect.center().y - btn_h / 2.0;
         for (index, (label, kind, tip)) in labels.iter().enumerate() {
             let x = rect.min.x + pad + index as f32 * (btn_w + gap);
             let btn_rect = Rect::from_min_size(pos2(x, y), Vec2::new(btn_w, btn_h));
             let btn_id = ui.make_persistent_id(("report-action", &item.id, index));
             let btn_resp = ui.interact(btn_rect, btn_id, Sense::click());
+            if btn_resp.hovered() {
+                over_button = true;
+            }
             let btn_fill = if btn_resp.is_pointer_button_down_on() {
                 Color32::from_rgb(0x25, 0x24, 0x24)
             } else if btn_resp.hovered() {
@@ -5538,10 +5305,17 @@ fn report_drawer_item(
     }
 
     if action.is_none() && response.clicked() {
-        action = Some(ReportRowAction::OpenDetail);
+        action = Some(ReportRowAction::Map);
     }
-    if action.is_none() {
-        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if action.is_none() && !over_button {
+        let tip = if selected {
+            "正在地圖上顯示這筆報告；再點卡片、雙擊地圖或按小房子還原"
+        } else {
+            "點一下把這筆報告的震央與鄉鎮震度分布顯示到地圖上"
+        };
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
     }
     action
 }

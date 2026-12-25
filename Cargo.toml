@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/trem-core", "crates/trem-cli", "crates/trem-go"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 # egui / eframe 0.38 整個家族都要求 1.95 以上，宣告低於它們沒有意義。
 rust-version = "1.95"
