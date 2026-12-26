@@ -577,9 +577,9 @@ impl TremGo {
         }
         job.requested = true;
         let path = job.path.clone();
-        let ctx = ctx.clone();
+        let wake = ctx.clone();
         ctx.request_screenshot(move |image| {
-            let [width, height] = image.size();
+            let [width, height] = image.resolution();
             let mut rgb = Vec::with_capacity(width * height * 3);
             for pixel in image.pixels() {
                 rgb.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
@@ -589,8 +589,8 @@ impl TremGo {
                 Ok(()) => log::info!("截圖已儲存：{}（{width}×{height}）", path.display()),
                 Err(error) => log::error!("截圖寫入失敗（{}）：{error}", path.display()),
             }
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            ctx.request_repaint();
+            wake.send_viewport_cmd(ViewportCommand::Close);
+            wake.request_repaint();
         });
     }
 
