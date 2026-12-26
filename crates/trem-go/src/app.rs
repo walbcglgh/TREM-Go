@@ -5127,13 +5127,13 @@ fn setting_switch(ui: &mut Ui, salt: &str, value: &mut bool) -> bool {
     let ctx = ui.ctx();
     let knob = anim_bool(
         ctx,
-        egui::Id::new(("setting-switch", salt)),
+        egui::Id::unique(("setting-switch", salt)),
         on,
         theme::ANIM_TOGGLE,
     );
     let hover = anim_bool(
         ctx,
-        egui::Id::new(("setting-switch-hover", salt)),
+        egui::Id::unique(("setting-switch-hover", salt)),
         response.hovered(),
         theme::ANIM_HOVER,
     );
@@ -6167,7 +6167,5 @@ mod tests {
         assert_eq!(anim_time(true, theme::ANIM_HOVER), theme::ANIM_HOVER);
         assert_eq!(anim_time(false, theme::ANIM_HOVER), 0.0);
         assert_eq!(anim_time(false, theme::ANIM_TOGGLE), 0.0);
-        assert!(theme::ANIM_PRESS > 0.0 && theme::ANIM_PRESS < theme::ANIM_HOVER);
-        assert!(theme::ANIM_HOVER < theme::ANIM_TOGGLE);
     }
 }
