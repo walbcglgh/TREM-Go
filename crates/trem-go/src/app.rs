@@ -5739,9 +5739,11 @@ mod tests {
             for after in [0.0_f32, 80.0, 250.0] {
                 let h = observed_scroll_height(avail, after, 30);
                 assert!(h >= 0.0);
-                // 高度必須是整列高度 n*28 - 4（或 0），不會切半列。
-                let n = (h + 4.0) / 28.0;
-                assert!((n - n.round()).abs() < 0.001, "not whole rows: {h}");
+                // 高度必須是整列高度 n*28 - 4（0 列時為 0），不會切半列。
+                if h > 0.0 {
+                    let n = (h + 4.0) / 28.0;
+                    assert!((n - n.round()).abs() < 0.001, "not whole rows: {h}");
+                }
                 assert!(h + after + 24.0 <= avail + 0.001 || h == 0.0);
             }
         }
