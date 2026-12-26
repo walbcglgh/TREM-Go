@@ -2111,9 +2111,24 @@ impl TremGo {
                 } else {
                     (preview_sum + (preview_n - 1) as f32 * PREVIEW_GAP).min(320.0)
                 };
-                let top_max_h =
-                    right_column_slots(rect.min.y, rect.bottom(), STATION_CARD_H, 0.0, min_body_h)
-                        .0;
+                // 收合預覽時，報告區高度就是預覽內容實際高度，讓測站島緊接在報告卡下方，
+                // 不要把測站島釘在視窗底部、在兩者之間留下一大片空白；展開時才讓清單撐滿並把測站島推到底部。
+                let preview_h = if expanded {
+                    None
+                } else if preview_n == 0 {
+                    Some(52.0)
+                } else {
+                    Some(min_body_h)
+                };
+                let top_max_h = right_column_slots(
+                    rect.min.y,
+                    rect.bottom(),
+                    STATION_CARD_H,
+                    0.0,
+                    min_body_h,
+                    preview_h,
+                )
+                .0;
                 let top_clip = Rect::from_min_max(
                     rect.min,
                     pos2(rect.max.x, (rect.min.y + top_max_h).min(rect.max.y)),
@@ -2136,13 +2151,14 @@ impl TremGo {
                     STATION_CARD_H,
                     top_used,
                     min_body_h,
+                    preview_h,
                 );
                 let bar = Rect::from_min_max(
                     pos2(col_left, bar_top),
                     pos2(col_right, bar_top + REPORT_BAR_H),
                 );
 
-                // 2) 地震報告標題列：永遠顯示標題與右側角括號箭頭（<／>），不顯示筆數。
+                // 2) 地震報告標題列：永遠顯示標題與右側上下箭頭（收合向下、展開向上），不顯示筆數。
                 let bar_resp = col.allocate_rect(bar, Sense::click());
                 let bar_hover = anim_bool(
                     col.ctx(),
@@ -2176,7 +2192,7 @@ impl TremGo {
                 } else {
                     "展開地震報告"
                 };
-                // 展開時箭頭向右（0）、收合時向左（π），切換時平滑旋轉。
+                // 收合時箭頭向下（π/2，提示往下展開）、展開時向上（-π/2，提示往上收合），切換時平滑旋轉。
                 let chevron = anim_bool(
                     col.ctx(),
                     bar_resp.id.with("chevron"),
@@ -2188,7 +2204,7 @@ impl TremGo {
                     col.painter(),
                     chevron_center,
                     14.0,
-                    std::f32::consts::PI * (1.0 - chevron),
+                    std::f32::consts::FRAC_PI_2 * (1.0 - 2.0 * chevron),
                     arrow_color,
                 );
                 if bar_resp.clicked() {
@@ -2198,7 +2214,7 @@ impl TremGo {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(chev_tip);
 
-                // 3) 報告內容拿滿標題列到測站島之間的所有空間；測站島永遠釘在右欄底部。
+                // 3) 報告內容區：展開時拿滿標題列到測站島之間的所有空間；收合時剛好包住預覽卡。
                 let body_rect =
                     Rect::from_min_max(pos2(col_left, body_top), pos2(col_right, body_bottom));
                 let station_rect = Rect::from_min_max(
@@ -2311,7 +2327,7 @@ impl TremGo {
                     }
                 }
 
-                // 4) 即時地動資料島 —— 固定顯示「我的測站」，永遠貼在右欄底部。
+                // 4) 即時地動資料島 —— 固定顯示「我的測站」；收合預覽時緊接報告卡下方，展開清單時貼在右欄底部。
                 {
                     let mut station_ui = col.new_child(
                         egui::UiBuilder::new()
@@ -5948,22 +5964,34 @@ fn observed_list_budget(top_budget: f32, before_h: f32, after_h: f32, count: usi
 /// 回傳 `(top_max_h, bar_top, station_top, body_top, body_bottom)`：
 /// - `top_max_h` 是上方事件卡群的高度上限，已先扣掉 `min_body_h`（前 3 張報告卡所需高度），
 ///   讓「最大觀測震度」在空間不夠時縮自己的捲動列表，不擠壓報告卡。
-/// - `bar_top` 緊接上方事件卡實際下緣，`station_top` 永遠貼齊右欄底部。
+/// - `bar_top` 緊接上方事件卡實際下緣。
+/// - `preview_h` 為 `None`（展開清單）時，報告區拿滿剩餘空間、測站島貼齊右欄底部；
+///   為 `Some(h)`（收合預覽）時，報告區高度取 `min(h, 可用空間)`，測站島緊接在報告區下方
+///   （空間足夠時與報告區只隔一個 `COLUMN_GAP`），剩餘空白留在測站島下方。
 fn right_column_slots(
     rect_top: f32,
     rect_bottom: f32,
     station_h: f32,
     top_used: f32,
     min_body_h: f32,
+    preview_h: Option<f32>,
 ) -> (f32, f32, f32, f32, f32) {
-    let station_top = (rect_bottom - station_h).max(rect_top);
+    let pinned_station_top = (rect_bottom - station_h).max(rect_top);
     let top_max_h =
-        (station_top - rect_top - REPORT_BAR_H - 3.0 * COLUMN_GAP - min_body_h).max(0.0);
+        (pinned_station_top - rect_top - REPORT_BAR_H - 3.0 * COLUMN_GAP - min_body_h).max(0.0);
     let top_slot_h = top_used.clamp(0.0, top_max_h);
-    let max_bar_top = (station_top - COLUMN_GAP - REPORT_BAR_H).max(rect_top);
+    let max_bar_top = (pinned_station_top - COLUMN_GAP - REPORT_BAR_H).max(rect_top);
     let bar_top = (rect_top + top_slot_h + COLUMN_GAP).clamp(rect_top, max_bar_top);
-    let body_top = (bar_top + REPORT_BAR_H + COLUMN_GAP).min(station_top);
-    let body_bottom = (station_top - COLUMN_GAP).max(body_top);
+    let body_top = (bar_top + REPORT_BAR_H + COLUMN_GAP).min(pinned_station_top);
+    let max_body_bottom = (pinned_station_top - COLUMN_GAP).max(body_top);
+    let (body_bottom, station_top) = match preview_h {
+        Some(h) => {
+            let body_h = h.max(0.0).min(max_body_bottom - body_top);
+            let bottom = body_top + body_h;
+            (bottom, (bottom + COLUMN_GAP).min(pinned_station_top))
+        }
+        None => (max_body_bottom, pinned_station_top),
+    };
     (top_max_h, bar_top, station_top, body_top, body_bottom)
 }
 
@@ -6019,8 +6047,14 @@ mod tests {
         let obs_section_h = if list_h > 0.0 { 39.0 + list_h } else { 0.0 };
         let top_used = before_h + obs_section_h + actual_after_h;
 
-        let (_, bar_top, station_top, body_top, body_bottom) =
-            right_column_slots(0.0, col_h, STATION_CARD_H, top_used, min_body_h);
+        let (_, bar_top, station_top, body_top, body_bottom) = right_column_slots(
+            0.0,
+            col_h,
+            STATION_CARD_H,
+            top_used,
+            min_body_h,
+            Some(min_body_h),
+        );
         assert!(bar_top >= 0.0);
         assert!(
             bar_top + REPORT_BAR_H <= station_top + 0.001,
@@ -6029,7 +6063,7 @@ mod tests {
         assert!(body_top >= bar_top + REPORT_BAR_H);
         assert!(body_top <= body_bottom + 0.001);
         assert!(body_bottom <= station_top + 0.001);
-        assert!((station_top + STATION_CARD_H - col_h).abs() < 0.001);
+        assert!(station_top + STATION_CARD_H <= col_h + 0.001);
         let rows = if list_h > 0.0 {
             ((list_h + OBS_ROW_GAP) / OBS_ROW_STRIDE).round() as usize
         } else {
@@ -6049,19 +6083,77 @@ mod tests {
     }
 
     #[test]
-    fn right_column_slots_never_overlap_and_pin_station() {
+    fn right_column_slots_never_overlap_and_fit_preview_or_pin_station() {
         for col_h in [240.0_f32, 400.0, 600.0, 720.0, 967.0, 1200.0, 1600.0] {
             for top_used in [-10.0_f32, 0.0, 34.0, 200.0, 500.0, 2000.0] {
                 let min_body_h = if top_used < 0.0 { 204.0 } else { 166.0 };
-                let (top_max_h, bar_top, station_top, body_top, body_bottom) =
-                    right_column_slots(14.0, 14.0 + col_h, STATION_CARD_H, top_used, min_body_h);
+                for preview_h in [None, Some(52.0_f32), Some(226.0), Some(320.0)] {
+                    let (top_max_h, bar_top, station_top, body_top, body_bottom) =
+                        right_column_slots(
+                            14.0,
+                            14.0 + col_h,
+                            STATION_CARD_H,
+                            top_used,
+                            min_body_h,
+                            preview_h,
+                        );
+                    assert!(top_max_h >= 0.0);
+                    assert!(bar_top >= 14.0);
+                    assert!(bar_top + REPORT_BAR_H <= station_top + 0.001);
+                    assert!(body_top >= bar_top + REPORT_BAR_H - 0.001);
+                    assert!(body_top <= body_bottom);
+                    assert!(body_bottom <= station_top);
+                    assert!(station_top + STATION_CARD_H <= 14.0 + col_h + 0.001);
+                    match preview_h {
+                        None => {
+                            assert!((station_top + STATION_CARD_H - (14.0 + col_h)).abs() < 0.001);
+                            assert!((body_bottom - (station_top - COLUMN_GAP)).abs() < 0.001);
+                        }
+                        Some(h) => {
+                            // 收合預覽：測站島緊接報告區下方（一個 COLUMN_GAP），其餘空白留在測站島下方。
+                            assert!((station_top - (body_bottom + COLUMN_GAP)).abs() < 0.001);
+                            let avail =
+                                (14.0 + col_h - STATION_CARD_H - COLUMN_GAP - body_top).max(0.0);
+                            assert!((body_bottom - body_top - h.min(avail)).abs() < 0.001);
+                            // 標題列位置與展開時完全一致（不因預覽高度而上下跳動）。
+                            let (_, expanded_bar_top, ..) = right_column_slots(
+                                14.0,
+                                14.0 + col_h,
+                                STATION_CARD_H,
+                                top_used,
+                                min_body_h,
+                                None,
+                            );
+                            assert!((bar_top - expanded_bar_top).abs() < 0.001);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_preview_places_station_right_below_cards_on_tall_window() {
+        // 使用者回報「跑到下面去了」的情境：視窗約 1009px 高、無預警無觀測震度（top_used 很小），
+        // 3 張預覽卡（1 大 2 小，共 88 + 64 + 64 + 2*5 = 226px）下方應直接接測站島。
+        let preview_h = REPORT_CARD_FEATURED_H + 2.0 * REPORT_CARD_STD_H + 2.0 * PREVIEW_GAP;
+        assert!((preview_h - 226.0).abs() < 0.001);
+        for col_h in [967.0_f32, 995.0, 1200.0] {
+            for top_used in [0.0_f32, 34.0] {
+                let (top_max_h, bar_top, station_top, body_top, body_bottom) = right_column_slots(
+                    14.0,
+                    14.0 + col_h,
+                    STATION_CARD_H,
+                    top_used,
+                    preview_h,
+                    Some(preview_h),
+                );
                 assert!(top_max_h >= 0.0);
-                assert!(bar_top >= 14.0);
-                assert!(bar_top + REPORT_BAR_H <= station_top + 0.001);
-                assert!(body_top >= bar_top + REPORT_BAR_H - 0.001);
-                assert!(body_top <= body_bottom);
-                assert!(body_bottom <= station_top);
-                assert!((station_top + STATION_CARD_H - (14.0 + col_h)).abs() < 0.001);
+                assert!((body_bottom - body_top - preview_h).abs() < 0.001);
+                assert!((station_top - (body_bottom + COLUMN_GAP)).abs() < 0.001);
+                assert!((body_top - (bar_top + REPORT_BAR_H + COLUMN_GAP)).abs() < 0.001);
+                // 測站島明顯高於右欄底部（餘白在測站島下方而不是卡與測站之間）。
+                assert!(14.0 + col_h - (station_top + STATION_CARD_H) > 200.0);
             }
         }
     }
