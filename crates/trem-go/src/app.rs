@@ -25,6 +25,7 @@ use egui::{
     Stroke, Ui, UserAttentionType, Vec2, ViewportCommand, WindowLevel,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use trem_core::client::Event;
 use trem_core::intensity::level_from_float;
 use trem_core::model::{Report, ReportListItem, RtsStationRaw, StationRecord};
@@ -73,6 +74,39 @@ const SET_ACCENT: Color32 = Color32::from_rgb(0xbe, 0xff, 0x0c);
 const SET_DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 const SET_SWITCH_ON: Color32 = Color32::from_rgb(0x34, 0xc7, 0x59);
 const SET_SWITCH_OFF: Color32 = Color32::from_rgb(0x3f, 0x3f, 0x46);
+
+/// 介面動畫開關（設定 → 一般 → 介面動畫）；關閉時所有過渡直接跳到終值。
+static UI_ANIMATIONS: AtomicBool = AtomicBool::new(true);
+
+/// 套用設定檔的「介面動畫」開關。
+fn set_ui_animations(enabled: bool) {
+    UI_ANIMATIONS.store(enabled, Ordering::Relaxed);
+}
+
+/// 依設定決定動畫時間常數：關閉動畫時給 0 秒，egui 會直接跳到終值。
+fn anim_time(enabled: bool, time: f32) -> f32 {
+    if enabled {
+        time
+    } else {
+        0.0
+    }
+}
+
+/// 把布林狀態平滑成 0–1（`cubic_out`）。egui 只在 0 < 值 < 1 的過渡期間要求重繪，
+/// 動畫結束就停止，不會增加待機時的重繪次數。
+///
+/// 關閉動畫時改用 0 秒時間常數，讓 egui 內部的動畫狀態直接對齊終值，重新開啟時不會補播舊動畫。
+fn anim_bool(ctx: &egui::Context, id: egui::Id, target: bool, time: f32) -> f32 {
+    let time = anim_time(UI_ANIMATIONS.load(Ordering::Relaxed), time);
+    ctx.animate_bool_with_time_and_easing(id, target, time, egui::emath::easing::cubic_out)
+}
+
+/// 按鈕的懸停與按下程度（0–1）：滑鼠移入淡入、按住加深，放開後平滑退回。
+fn press_amounts(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool) -> (f32, f32) {
+    let hover = anim_bool(ctx, id.with("hover"), hovered, theme::ANIM_HOVER);
+    let press = anim_bool(ctx, id.with("press"), pressed, theme::ANIM_PRESS);
+    (hover, press)
+}
 
 /// 縣市顯示順序（北到南，與 TREM-Lite `region` 表一致）。
 const CITY_ORDER: [&str; 22] = [
@@ -2110,11 +2144,17 @@ impl TremGo {
 
                 // 2) 地震報告標題列：永遠顯示標題與右側角括號箭頭（<／>），不顯示筆數。
                 let bar_resp = col.allocate_rect(bar, Sense::click());
-                let bar_bg = if bar_resp.hovered() {
-                    Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 245)
-                } else {
-                    Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240)
-                };
+                let bar_hover = anim_bool(
+                    col.ctx(),
+                    bar_resp.id.with("hover"),
+                    bar_resp.hovered(),
+                    theme::ANIM_HOVER,
+                );
+                let bar_bg = theme::mix(
+                    Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240),
+                    Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 245),
+                    bar_hover,
+                );
                 col.painter()
                     .rect_filled(bar, CornerRadius::same(10), bar_bg);
                 col.painter().rect_stroke(
@@ -2131,17 +2171,26 @@ impl TremGo {
                     theme::TEXT,
                 );
                 let chevron_center = pos2(bar.max.x - 20.0, bar.center().y);
-                let (chev_dir, chev_tip) = if expanded {
-                    (ChevronDir::Right, "收合地震報告")
+                let chev_tip = if expanded {
+                    "收合地震報告"
                 } else {
-                    (ChevronDir::Left, "展開地震報告")
+                    "展開地震報告"
                 };
-                let arrow_color = if bar_resp.hovered() {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                };
-                paint_chevron(col.painter(), chevron_center, 14.0, chev_dir, arrow_color);
+                // 展開時箭頭向右（0）、收合時向左（π），切換時平滑旋轉。
+                let chevron = anim_bool(
+                    col.ctx(),
+                    bar_resp.id.with("chevron"),
+                    expanded,
+                    theme::ANIM_TOGGLE,
+                );
+                let arrow_color = theme::mix(theme::MUTED, theme::TEXT, bar_hover);
+                paint_chevron_angle(
+                    col.painter(),
+                    chevron_center,
+                    14.0,
+                    std::f32::consts::PI * (1.0 - chevron),
+                    arrow_color,
+                );
                 if bar_resp.clicked() {
                     toggle = true;
                 }
@@ -2811,6 +2860,7 @@ impl TremGo {
                 self.settings.toast = Some(("設定檔儲存失敗".to_string(), clock::now_millis()));
             }
             crate::apply_autostart(self.config.behavior.start_with_system);
+            set_ui_animations(self.config.behavior.animations);
             self.ctx
                 .send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
             self.settings.station_picker_open = false;
@@ -2917,6 +2967,7 @@ impl TremGo {
 
         // 「介面」：字體大小縮放放在一般頁第一個群組，方便長輩與家人快速找到。
         let mut scale_changed = false;
+        let mut anim_changed = false;
         settings_group(ui, "介面", |ui| {
             let scale = sanitize_ui_scale(self.config.behavior.ui_scale);
             settings_row_split(ui, false, "字體大小", None, |ui| {
@@ -2954,9 +3005,21 @@ impl TremGo {
                     scale_changed = true;
                 }
             });
+            settings_row_split(ui, true, "介面動畫", None, |ui| {
+                if setting_switch(
+                    ui,
+                    "behavior.animations",
+                    &mut self.config.behavior.animations,
+                ) {
+                    anim_changed = true;
+                }
+            });
         });
-        if scale_changed {
+        if scale_changed || anim_changed {
             changes.save = true;
+        }
+        if anim_changed {
+            set_ui_animations(self.config.behavior.animations);
         }
 
         let mut picked_station: Option<String> = None;
@@ -3013,7 +3076,11 @@ impl TremGo {
                 }
             });
             settings_row_split(ui, true, "自動縮放到事件", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.focus_map_when_eew) {
+                if setting_switch(
+                    ui,
+                    "focus_map_when_eew",
+                    &mut self.config.behavior.focus_map_when_eew,
+                ) {
                     auto_changed = true;
                 }
             });
@@ -3038,7 +3105,11 @@ impl TremGo {
             let mut autostart_changed = false;
             let has_sub = self.config.behavior.start_with_system;
             settings_row_split(ui, has_sub, "開機時自動啟動", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.start_with_system) {
+                if setting_switch(
+                    ui,
+                    "start_with_system",
+                    &mut self.config.behavior.start_with_system,
+                ) {
                     autostart_changed = true;
                 }
             });
@@ -3048,7 +3119,11 @@ impl TremGo {
             }
             if self.config.behavior.start_with_system {
                 settings_row_split(ui, false, "開機啟動時顯示主視窗", None, |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.autostart_show_window) {
+                    if setting_switch(
+                        ui,
+                        "autostart_show_window",
+                        &mut self.config.behavior.autostart_show_window,
+                    ) {
                         changes.save = true;
                     }
                 });
@@ -3061,22 +3136,38 @@ impl TremGo {
         let mut saved = false;
         settings_group(ui, "跳出主視窗", |ui| {
             settings_row_split(ui, false, "地震預警", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.focus_window_when_eew) {
+                if setting_switch(
+                    ui,
+                    "focus_window_when_eew",
+                    &mut self.config.behavior.focus_window_when_eew,
+                ) {
                     saved = true;
                 }
             });
             settings_row_split(ui, true, "地震檢知", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.focus_window_when_detect) {
+                if setting_switch(
+                    ui,
+                    "focus_window_when_detect",
+                    &mut self.config.behavior.focus_window_when_detect,
+                ) {
                     saved = true;
                 }
             });
             settings_row_split(ui, true, "震度速報", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.focus_window_when_shake) {
+                if setting_switch(
+                    ui,
+                    "focus_window_when_shake",
+                    &mut self.config.behavior.focus_window_when_shake,
+                ) {
                     saved = true;
                 }
             });
             settings_row_split(ui, true, "地震報告", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.focus_window_when_report) {
+                if setting_switch(
+                    ui,
+                    "focus_window_when_report",
+                    &mut self.config.behavior.focus_window_when_report,
+                ) {
                     saved = true;
                 }
             });
@@ -3084,7 +3175,7 @@ impl TremGo {
 
         settings_group(ui, "子母畫面", |ui| {
             settings_row_split(ui, false, "顯示子母畫面", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.show_pip) {
+                if setting_switch(ui, "show_pip", &mut self.config.behavior.show_pip) {
                     saved = true;
                 }
             });
@@ -3092,7 +3183,7 @@ impl TremGo {
 
         settings_group(ui, "視窗其他", |ui| {
             settings_row_split(ui, false, "視窗總是置頂", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.always_on_top) {
+                if setting_switch(ui, "always_on_top", &mut self.config.behavior.always_on_top) {
                     saved = true;
                     let level = if self.config.behavior.always_on_top {
                         WindowLevel::AlwaysOnTop
@@ -3104,17 +3195,25 @@ impl TremGo {
                 }
             });
             settings_row_split(ui, true, "預警時暫時置頂", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.always_on_top_when_eew) {
+                if setting_switch(
+                    ui,
+                    "always_on_top_when_eew",
+                    &mut self.config.behavior.always_on_top_when_eew,
+                ) {
                     saved = true;
                 }
             });
             settings_row_split(ui, true, "預警時閃爍工作列圖示", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.flash_window_when_eew) {
+                if setting_switch(
+                    ui,
+                    "flash_window_when_eew",
+                    &mut self.config.behavior.flash_window_when_eew,
+                ) {
                     saved = true;
                 }
             });
             settings_row_split(ui, true, "關閉視窗時縮到系統匣", None, |ui| {
-                if setting_switch(ui, &mut self.config.behavior.close_to_tray) {
+                if setting_switch(ui, "close_to_tray", &mut self.config.behavior.close_to_tray) {
                     saved = true;
                 }
             });
@@ -3129,7 +3228,7 @@ impl TremGo {
         let mut saved = false;
         settings_group(ui, "音效", |ui| {
             settings_row_split(ui, false, "播放音效", None, |ui| {
-                if setting_switch(ui, &mut self.config.audio.enabled) {
+                if setting_switch(ui, "audio.enabled", &mut self.config.audio.enabled) {
                     saved = true;
                 }
             });
@@ -3366,7 +3465,7 @@ impl TremGo {
         let mut auto_restart = self.config.update.auto_restart;
         settings_group(ui, "套用更新", |ui| {
             settings_row_split(ui, false, "下載完成後自動重新啟動", None, |ui| {
-                if setting_switch(ui, &mut auto_restart) {
+                if setting_switch(ui, "update.auto_restart", &mut auto_restart) {
                     changes.save = true;
                 }
             });
@@ -3652,11 +3751,17 @@ impl TremGo {
         );
         let close_id = ui.make_persistent_id("picker-inline-close");
         let close_resp = ui.interact(close_rect, close_id, Sense::click());
-        let close_bg = if close_resp.hovered() {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x17)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)
-        };
+        let close_hover = anim_bool(
+            ui.ctx(),
+            close_id.with("hover"),
+            close_resp.hovered(),
+            theme::ANIM_HOVER,
+        );
+        let close_bg = theme::mix(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
+            close_hover,
+        );
         painter.rect_filled(close_rect, CornerRadius::same(6), close_bg);
         painter.text(
             close_rect.center(),
@@ -4017,6 +4122,7 @@ impl TremGo {
 impl eframe::App for TremGo {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.update_ui_scale(ui.ctx());
+        set_ui_animations(self.config.behavior.animations);
         self.pump();
         let signals = self.board.expire(self.now_ms());
         self.handle_signals(signals);
@@ -4141,6 +4247,19 @@ fn paint_pip(ui: &mut Ui, eew: &ActiveEew, return_main: &mut bool, dismiss: &mut
 
     let close = Rect::from_min_size(pos2(bar.max.x - 26.0, bar.min.y + 4.0), Vec2::splat(20.0));
     let close_response = ui.interact(close, ui.scope_id().with("pip-close"), Sense::click());
+    let close_hover = anim_bool(
+        ui.ctx(),
+        close_response.id.with("hover"),
+        close_response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    if close_hover > 0.01 {
+        painter.rect_filled(
+            close,
+            CornerRadius::same(6),
+            theme::fade(foreground, 0.18 * close_hover),
+        );
+    }
     painter.text(
         close.center(),
         Align2::CENTER_CENTER,
@@ -4153,6 +4272,19 @@ fn paint_pip(ui: &mut Ui, eew: &ActiveEew, return_main: &mut bool, dismiss: &mut
     }
     let back = Rect::from_min_size(pos2(bar.max.x - 52.0, bar.min.y + 4.0), Vec2::splat(20.0));
     let back_response = ui.interact(back, ui.scope_id().with("pip-back"), Sense::click());
+    let back_hover = anim_bool(
+        ui.ctx(),
+        back_response.id.with("hover"),
+        back_response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    if back_hover > 0.01 {
+        painter.rect_filled(
+            back,
+            CornerRadius::same(6),
+            theme::fade(foreground, 0.18 * back_hover),
+        );
+    }
     painter.text(
         back.center(),
         Align2::CENTER_CENTER,
@@ -4510,13 +4642,18 @@ fn replay_pill(ui: &mut Ui) -> bool {
     let stop_rect =
         Rect::from_center_size(pos2(rect.max.x - 26.0, rect.center().y), Vec2::splat(28.0));
     let stop = ui.interact(stop_rect, ui.scope_id().with("replay-stop"), Sense::click());
-    let fill = if stop.is_pointer_button_down_on() {
-        theme::fade(theme::BLACK, 0.28)
-    } else if stop.hovered() {
-        theme::fade(theme::BLACK, 0.16)
-    } else {
-        theme::fade(theme::BLACK, 0.08)
-    };
+    let (hover, press) = press_amounts(
+        ui.ctx(),
+        stop.id,
+        stop.hovered(),
+        stop.is_pointer_button_down_on(),
+    );
+    let fill = theme::mix(
+        theme::fade(theme::BLACK, 0.08),
+        theme::fade(theme::BLACK, 0.16),
+        hover,
+    );
+    let fill = theme::mix(fill, theme::fade(theme::BLACK, 0.28), press);
     ui.painter().circle_filled(stop_rect.center(), 14.0, fill);
     ui.painter().rect_filled(
         Rect::from_center_size(stop_rect.center(), Vec2::splat(9.0)),
@@ -4530,11 +4667,14 @@ fn replay_pill(ui: &mut Ui) -> bool {
 /// 更新已就緒的提示膠囊 —— 點擊立即重新啟動。
 fn update_pill(ui: &mut Ui, version: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDE_WIDTH, 32.0), Sense::click());
-    let fill = if response.hovered() {
-        theme::BOX[0]
-    } else {
-        theme::BOX[0].linear_multiply(0.8)
-    };
+    let (hover, press) = press_amounts(
+        ui.ctx(),
+        response.id,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    );
+    let fill = theme::mix(theme::BOX[0].linear_multiply(0.8), theme::BOX[0], hover);
+    let fill = theme::mix(fill, theme::BOX[0].linear_multiply(0.62), press);
     ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
     ui.painter().text(
         pos2(rect.min.x + 16.0, rect.center().y),
@@ -4557,13 +4697,14 @@ fn pill_button(ui: &mut Ui, text: &str) -> Response {
         galley.size() + Vec2::new(icon_w + icon_gap + 20.0, 10.0),
         Sense::click(),
     );
-    let fill = if response.is_pointer_button_down_on() {
-        theme::SURFACE.linear_multiply(1.45)
-    } else if response.hovered() {
-        theme::SURFACE.linear_multiply(1.25)
-    } else {
-        theme::SURFACE
-    };
+    let (hover, press) = press_amounts(
+        ui.ctx(),
+        response.id,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    );
+    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
+    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(1.45), press);
     ui.painter().rect_filled(rect, theme::RADIUS_PILL, fill);
     let content_w = icon_w + icon_gap + galley.size().x;
     let start_x = rect.center().x - content_w * 0.5;
@@ -4588,16 +4729,17 @@ fn pill_button(ui: &mut Ui, text: &str) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 圓形圖示按鈕 —— 左側按鈕統一用同一種底色，只有按下時加深。
+/// 圓形圖示按鈕 —— 左側按鈕統一用同一種底色，懸停與按下時平滑加深。
 fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-    let fill = if response.is_pointer_button_down_on() {
-        theme::SURFACE.linear_multiply(1.5)
-    } else if response.hovered() {
-        theme::SURFACE.linear_multiply(1.25)
-    } else {
-        theme::SURFACE
-    };
+    let (hover, press) = press_amounts(
+        ui.ctx(),
+        response.id,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    );
+    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
+    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(1.5), press);
     ui.painter().circle_filled(rect.center(), 20.0, fill);
     ui.painter().text(
         rect.center(),
@@ -4713,47 +4855,24 @@ fn paint_logo(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-/// 小箭頭的方向（全部用線段畫，不依賴字型符號）。
-#[derive(Clone, Copy, Debug)]
-enum ChevronDir {
-    Left,
-    Right,
-    Down,
-    Up,
-}
-
-fn paint_chevron(
+/// 角括號箭頭，以 `angle`（弧度）旋轉：`0` 向右、`FRAC_PI_2` 向下、`π` 向左、`-FRAC_PI_2` 向上。
+/// 全部用線段畫，不依賴字型符號；角度連續變化時可做出平滑翻轉。
+fn paint_chevron_angle(
     painter: &egui::Painter,
     center: Pos2,
     size: f32,
-    dir: ChevronDir,
+    angle: f32,
     color: Color32,
 ) {
     let s = size * 0.5;
-    let stroke = Stroke::new(2.0, color);
-    let points = match dir {
-        ChevronDir::Left => [
-            pos2(center.x + s * 0.35, center.y - s),
-            pos2(center.x - s * 0.35, center.y),
-            pos2(center.x + s * 0.35, center.y + s),
-        ],
-        ChevronDir::Right => [
-            pos2(center.x - s * 0.35, center.y - s),
-            pos2(center.x + s * 0.35, center.y),
-            pos2(center.x - s * 0.35, center.y + s),
-        ],
-        ChevronDir::Down => [
-            pos2(center.x - s, center.y - s * 0.35),
-            pos2(center.x, center.y + s * 0.35),
-            pos2(center.x + s, center.y - s * 0.35),
-        ],
-        ChevronDir::Up => [
-            pos2(center.x - s, center.y + s * 0.35),
-            pos2(center.x, center.y - s * 0.35),
-            pos2(center.x + s, center.y + s * 0.35),
-        ],
-    };
-    painter.add(egui::Shape::line(points.to_vec(), stroke));
+    let (sin, cos) = angle.sin_cos();
+    let rotate = |x: f32, y: f32| pos2(center.x + x * cos - y * sin, center.y + x * sin + y * cos);
+    let points = [
+        rotate(-s * 0.35, -s),
+        rotate(s * 0.35, 0.0),
+        rotate(-s * 0.35, s),
+    ];
+    painter.add(egui::Shape::line(points.to_vec(), Stroke::new(2.0, color)));
 }
 
 fn paint_home_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
@@ -4798,19 +4917,33 @@ fn expand_bounds(bounds: Rect, pad: f32) -> Rect {
     Rect::from_center_size(bounds.center(), size + size * (pad * 2.0))
 }
 
-/// 設定視窗左側選單的一項。
+/// 設定視窗左側選單的一項（選取與懸停底色平滑淡入）。
 fn settings_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
-    let fill = if selected {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x17)
-    } else if response.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
+    let hover = anim_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let active = anim_bool(
+        ui.ctx(),
+        response.id.with("selected"),
+        selected,
+        theme::ANIM_TOGGLE,
+    );
+    let fill = theme::mix(
+        theme::mix(
+            Color32::TRANSPARENT,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d),
+            hover,
+        ),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
+        active,
+    );
+    if fill.a() > 0 {
         painter.rect_filled(rect, CornerRadius::same(8), fill);
     }
     let font = if selected {
@@ -4824,7 +4957,7 @@ fn settings_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
         Align2::LEFT_CENTER,
         shown,
         font,
-        if selected { SET_TEXT } else { SET_MUTED },
+        theme::mix(SET_MUTED, SET_TEXT, active),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -4982,28 +5115,38 @@ fn wrap_to_width(
     lines
 }
 
-/// 綠色開關（42×24）—— 對應 TREM-Lite `.settings-switch`。
-fn setting_switch(ui: &mut Ui, value: &mut bool) -> bool {
+/// 綠色開關（42×24）—— 對應 TREM-Lite `.settings-switch`，撥桿與底色平滑滑動。
+/// `salt` 是穩定的動畫識別（用設定鍵名），列增減時不會把別顆開關的動畫帶過來。
+fn setting_switch(ui: &mut Ui, salt: &str, value: &mut bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
     let changed = response.clicked();
     if changed {
         *value = !*value;
     }
     let on = *value;
+    let ctx = ui.ctx();
+    let knob = anim_bool(
+        ctx,
+        egui::Id::new(("setting-switch", salt)),
+        on,
+        theme::ANIM_TOGGLE,
+    );
+    let hover = anim_bool(
+        ctx,
+        egui::Id::new(("setting-switch-hover", salt)),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
     let painter = ui.painter();
-    let track = if on { SET_SWITCH_ON } else { SET_SWITCH_OFF };
+    let track = theme::mix(SET_SWITCH_OFF, SET_SWITCH_ON, knob);
     painter.rect_filled(rect, CornerRadius::same(12), track);
-    let knob_x = if on {
-        rect.max.x - 3.0 - 18.0
-    } else {
-        rect.min.x + 3.0
-    };
+    let knob_x = rect.min.x + 3.0 + knob * (rect.width() - 6.0 - 18.0);
     painter.circle_filled(pos2(knob_x + 9.0, rect.center().y), 9.0, Color32::WHITE);
-    if response.hovered() {
+    if hover > 0.01 {
         painter.rect_stroke(
             rect,
             CornerRadius::same(12),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22)),
+            Stroke::new(1.0, theme::fade(Color32::WHITE, 0.13 * hover)),
             egui::StrokeKind::Inside,
         );
     }
@@ -5011,24 +5154,59 @@ fn setting_switch(ui: &mut Ui, value: &mut bool) -> bool {
     changed
 }
 
-/// 設定頁的按鈕（可停用、可為危險樣式）。
+/// 設定頁的按鈕（可停用、可為危險樣式）；自繪以支援平滑的懸停與按下回饋。
 fn setting_button_enabled(ui: &mut Ui, text: &str, danger: bool, enabled: bool) -> Response {
     let text_color = if danger { SET_DANGER } else { SET_TEXT };
-    let stroke = if danger {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xff, 0x6b, 0x6b, 0x55))
+    let stroke_idle = if danger {
+        Color32::from_rgba_unmultiplied(0xff, 0x6b, 0x6b, 0x55)
     } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f))
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f)
     };
-    let button = egui::Button::new(
-        RichText::new(text)
-            .font(theme::body(13.5))
-            .color(text_color),
-    )
-    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 0x0f))
-    .stroke(stroke)
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(0.0, 30.0));
-    ui.add_enabled(enabled, button)
+    let stroke_hover = if danger {
+        Color32::from_rgba_unmultiplied(0xff, 0x6b, 0x6b, 0x99)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3d)
+    };
+    let fill_idle = Color32::from_rgba_unmultiplied(255, 255, 255, 0x0f);
+    let fill_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c);
+    let fill_press = Color32::from_rgba_unmultiplied(255, 255, 255, 0x2a);
+
+    // 與原本 egui::Button 相同的尺寸：文字加左右各 8px 內距、最小高度 30px。
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), theme::body(13.5), text_color);
+    let size = Vec2::new(galley.size().x + 16.0, 30.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let (hover, press) = press_amounts(
+        ui.ctx(),
+        response.id,
+        enabled && response.hovered(),
+        enabled && response.is_pointer_button_down_on(),
+    );
+    let mut painter = ui.painter().with_clip_rect(rect);
+    if !enabled {
+        painter.multiply_opacity(ui.visuals().disabled_alpha());
+    }
+    let fill = theme::mix(fill_idle, fill_hover, hover);
+    let fill = theme::mix(fill, fill_press, press);
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, theme::mix(stroke_idle, stroke_hover, hover)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    if enabled && response.hovered() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// 設定頁的一般按鈕。
@@ -5044,19 +5222,24 @@ fn setting_link_button(ui: &mut Ui, text: &str) -> Response {
         .layout_no_wrap(text.to_string(), font, SET_ACCENT);
     let size = galley.size() + Vec2::new(8.0, 6.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let color = if response.hovered() {
-        Color32::from_rgb(0xd6, 0xff, 0x6a)
-    } else {
-        SET_ACCENT
-    };
+    let hover = anim_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let color = theme::mix(SET_ACCENT, Color32::from_rgb(0xd6, 0xff, 0x6a), hover);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), theme::bold(13.0), color);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
-    if response.hovered() {
-        ui.painter()
-            .hline(rect.x_range(), rect.max.y - 3.0, Stroke::new(1.0, color));
+    if hover > 0.01 {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.max.y - 3.0,
+            Stroke::new(1.0, theme::fade(color, hover)),
+        );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -5106,16 +5289,24 @@ fn setting_dropdown<T: Clone + PartialEq>(
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let fill = if is_open {
-        Color32::from_rgb(0x26, 0x26, 0x2a)
-    } else {
-        SET_BG
-    };
-    let stroke_color = if is_open || response.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f)
-    };
+    let open_t = anim_bool(
+        ui.ctx(),
+        response.id.with("open"),
+        is_open,
+        theme::ANIM_TOGGLE,
+    );
+    let hover = anim_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let fill = theme::mix(SET_BG, Color32::from_rgb(0x26, 0x26, 0x2a), open_t);
+    let stroke_color = theme::mix(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a),
+        hover.max(open_t),
+    );
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), fill);
     painter.rect_stroke(
@@ -5138,15 +5329,12 @@ fn setting_dropdown<T: Clone + PartialEq>(
         font,
         SET_TEXT,
     );
-    paint_chevron(
+    // 收合時箭頭向下（FRAC_PI_2）、展開時向上（-FRAC_PI_2），切換時平滑旋轉。
+    paint_chevron_angle(
         painter,
         pos2(rect.max.x - 16.0, rect.center().y),
         9.0,
-        if is_open {
-            ChevronDir::Up
-        } else {
-            ChevronDir::Down
-        },
+        std::f32::consts::FRAC_PI_2 * (1.0 - open_t * 2.0),
         SET_MUTED,
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -5171,12 +5359,22 @@ fn setting_dropdown<T: Clone + PartialEq>(
                 let row_w = ui.available_width().max(width - 10.0);
                 let (row, mut resp) =
                     ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
-                if selected || resp.hovered() {
-                    let bg = if selected {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e)
-                    };
+                let row_hover = anim_bool(
+                    ui.ctx(),
+                    resp.id.with("hover"),
+                    resp.hovered(),
+                    theme::ANIM_HOVER,
+                );
+                let bg = if selected {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)
+                } else {
+                    theme::mix(
+                        Color32::TRANSPARENT,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e),
+                        row_hover,
+                    )
+                };
+                if bg.a() > 0 {
                     ui.painter().rect_filled(
                         row.shrink2(Vec2::new(0.0, 1.0)),
                         CornerRadius::same(6),
@@ -5214,16 +5412,19 @@ fn station_field_button(ui: &mut Ui, text: &str, open: bool) -> Response {
         .layout_no_wrap(text.to_string(), theme::body(13.5), SET_TEXT);
     let width = (galley.size().x + 54.0).clamp(200.0, 320.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let fill = if open {
-        Color32::from_rgb(0x26, 0x26, 0x2a)
-    } else {
-        SET_BG
-    };
-    let stroke_color = if open || response.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f)
-    };
+    let open_t = anim_bool(ui.ctx(), response.id.with("open"), open, theme::ANIM_TOGGLE);
+    let hover = anim_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let fill = theme::mix(SET_BG, Color32::from_rgb(0x26, 0x26, 0x2a), open_t);
+    let stroke_color = theme::mix(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a),
+        hover.max(open_t),
+    );
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), fill);
     painter.rect_stroke(
@@ -5240,15 +5441,11 @@ fn station_field_button(ui: &mut Ui, text: &str, open: bool) -> Response {
         theme::body(13.5),
         SET_TEXT,
     );
-    paint_chevron(
+    paint_chevron_angle(
         painter,
         pos2(rect.max.x - 16.0, rect.center().y),
         9.0,
-        if open {
-            ChevronDir::Up
-        } else {
-            ChevronDir::Down
-        },
+        std::f32::consts::FRAC_PI_2 * (1.0 - open_t * 2.0),
         SET_MUTED,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5337,23 +5534,30 @@ fn picker_item(
     if scroll_to {
         response.scroll_to_me(Some(egui::Align::Center));
     }
+    let anim_id = ui.make_persistent_id(("picker-item", text));
+    let hover = anim_bool(
+        ui.ctx(),
+        anim_id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let open_t = anim_bool(ui.ctx(), anim_id.with("open"), open, theme::ANIM_TOGGLE);
     let painter = ui.painter();
     let bg = Rect::from_min_max(
         pos2(rect.min.x + 2.0, rect.min.y + 1.0),
         pos2(rect.max.x - 2.0, rect.max.y - 1.0),
     );
-    if open {
-        painter.rect_filled(
-            bg,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c),
-        );
-    } else if response.hovered() {
-        painter.rect_filled(
-            bg,
-            CornerRadius::same(6),
+    let bg_fill = theme::mix(
+        theme::mix(
+            Color32::TRANSPARENT,
             Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e),
-        );
+            hover,
+        ),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c),
+        open_t,
+    );
+    if bg_fill.a() > 0 {
+        painter.rect_filled(bg, CornerRadius::same(6), bg_fill);
     }
     let font = if open || current {
         theme::bold(13.5)
@@ -5406,7 +5610,7 @@ fn audio_row(
     let mut changed = false;
     let mut preview = false;
     settings_row_split(ui, divider, label, hint, |ui| {
-        if setting_switch(ui, value) {
+        if setting_switch(ui, label, value) {
             changed = true;
         }
         if pill_button(ui, "試聽").clicked() {
@@ -5461,28 +5665,46 @@ fn report_drawer_item(
         REPORT_CARD_STD_H
     };
     let footer_h = if selected { REPORT_CARD_FOOTER_H } else { 0.0 };
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::click());
-    let response = response.on_hover_text(item.loc.as_str());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::hover());
+    // 以報告 ID 當互動識別：清單因新報告插入而位移時，選取動畫仍跟著同一張卡。
+    let card_id = ui.make_persistent_id(("report-card", &item.id));
+    let response = ui
+        .interact(rect, card_id, Sense::click())
+        .on_hover_text(item.loc.as_str());
     let body = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + body_h));
     let painter = ui.painter().with_clip_rect(rect);
     let radius = CornerRadius::same(12);
-    let fill = if selected {
-        Color32::from_rgb(0x32, 0x32, 0x36)
-    } else {
-        Color32::from_rgb(0x29, 0x29, 0x29)
-    };
+    let selected_t = anim_bool(
+        ui.ctx(),
+        card_id.with("selected"),
+        selected,
+        theme::ANIM_TOGGLE,
+    );
+    let hover_t = anim_bool(
+        ui.ctx(),
+        card_id.with("hover"),
+        response.hovered(),
+        theme::ANIM_HOVER,
+    );
+    let fill = theme::mix(
+        Color32::from_rgb(0x29, 0x29, 0x29),
+        Color32::from_rgb(0x2e, 0x2e, 0x2e),
+        hover_t * (1.0 - selected_t),
+    );
+    let fill = theme::mix(fill, Color32::from_rgb(0x32, 0x32, 0x36), selected_t);
     painter.rect_filled(rect, radius, fill);
+    let idle_border = Color32::from_rgba_unmultiplied(255, 255, 255, 0x22);
     let border = if replaying {
         if (now / 700).is_multiple_of(2) {
             Stroke::new(1.5, theme::EEW_WARN)
         } else {
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22))
+            Stroke::new(1.0, idle_border)
         }
-    } else if selected {
-        Stroke::new(1.5, theme::WAVE_P)
     } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x22))
+        Stroke::new(
+            1.0 + 0.5 * selected_t,
+            theme::mix(idle_border, theme::WAVE_P, selected_t),
+        )
     };
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
 
@@ -5627,13 +5849,18 @@ fn report_drawer_item(
             let btn_rect = Rect::from_min_size(pos2(x, y), Vec2::new(btn_w, btn_h));
             let btn_id = ui.make_persistent_id(("report-action", &item.id, index));
             let btn_resp = ui.interact(btn_rect, btn_id, Sense::click());
-            let btn_fill = if btn_resp.is_pointer_button_down_on() {
-                Color32::from_rgb(0x22, 0x22, 0x24)
-            } else if btn_resp.hovered() {
-                Color32::from_rgb(0x4c, 0x4c, 0x50)
-            } else {
-                Color32::from_rgb(0x3f, 0x3f, 0x44)
-            };
+            let (btn_hover, btn_press) = press_amounts(
+                ui.ctx(),
+                btn_id,
+                btn_resp.hovered(),
+                btn_resp.is_pointer_button_down_on(),
+            );
+            let btn_fill = theme::mix(
+                Color32::from_rgb(0x3f, 0x3f, 0x44),
+                Color32::from_rgb(0x4c, 0x4c, 0x50),
+                btn_hover,
+            );
+            let btn_fill = theme::mix(btn_fill, Color32::from_rgb(0x22, 0x22, 0x24), btn_press);
             painter.rect_filled(btn_rect, CornerRadius::same(7), btn_fill);
             painter.text(
                 btn_rect.center(),
@@ -5933,5 +6160,14 @@ mod tests {
             short_location("臺灣東南部海域  10.0 公里"),
             "臺灣東南部海域"
         );
+    }
+
+    #[test]
+    fn animation_time_snaps_to_zero_when_disabled() {
+        assert_eq!(anim_time(true, theme::ANIM_HOVER), theme::ANIM_HOVER);
+        assert_eq!(anim_time(false, theme::ANIM_HOVER), 0.0);
+        assert_eq!(anim_time(false, theme::ANIM_TOGGLE), 0.0);
+        assert!(theme::ANIM_PRESS > 0.0 && theme::ANIM_PRESS < theme::ANIM_HOVER);
+        assert!(theme::ANIM_HOVER < theme::ANIM_TOGGLE);
     }
 }

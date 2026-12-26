@@ -137,6 +137,9 @@ pub struct BehaviorConfig {
     /// 字體與介面整體縮放比例（1.0 = 100%，範圍 0.8–2.0）。
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// 介面動畫：按鈕懸停、按下、開關與選取切換的平滑過渡（關閉後直接切換）。
+    #[serde(default = "default_true")]
+    pub animations: bool,
 }
 
 /// 更新用的 minisign 公鑰（base64）。
@@ -206,6 +209,7 @@ impl Default for BehaviorConfig {
             start_with_system: true,
             autostart_show_window: false,
             ui_scale: 1.0,
+            animations: true,
         }
     }
 }
@@ -331,6 +335,7 @@ mod tests {
         assert!(config.behavior.close_to_tray);
         assert!(config.behavior.start_with_system);
         assert!(!config.behavior.autostart_show_window);
+        assert!(config.behavior.animations);
         assert!(config.update.auto_restart);
         assert!(config.update.endpoint.ends_with("/latest.json"));
         assert_eq!(config.update.pubkey, UPDATE_PUBKEY);
@@ -384,5 +389,15 @@ mod tests {
         assert_eq!(sanitize_ui_scale(9.0), UI_SCALE_MAX);
         assert_eq!(sanitize_ui_scale(f32::NAN), 1.0);
         assert_eq!(sanitize_ui_scale(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn animations_default_on_and_can_be_disabled() {
+        assert!(Config::default().behavior.animations);
+        let parsed: Config =
+            toml::from_str("[behavior]\nanimations = false\n").expect("應該能解析");
+        assert!(!parsed.behavior.animations);
+        let missing: Config = toml::from_str("[behavior]\n").expect("應該能解析");
+        assert!(missing.behavior.animations, "舊設定檔缺少時預設開啟");
     }
 }

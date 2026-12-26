@@ -131,6 +131,18 @@ pub fn fade(color: Color32, opacity: f32) -> Color32 {
     )
 }
 
+/// 依 `t`（0–1）在 `from` 與 `to` 之間內插（預乘 alpha，從透明色淡入也正確）。
+pub fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
+    from.lerp_to_gamma(to, t.clamp(0.0, 1.0))
+}
+
+/// 介面動畫時間（秒）。只在狀態切換後的過渡期間要求重繪，結束即停止，不影響待機耗用。
+pub const ANIM_HOVER: f32 = 0.12;
+/// 按下按鈕的加深回饋。
+pub const ANIM_PRESS: f32 = 0.06;
+/// 開關撥桿、分頁選取、箭頭方向等狀態切換。
+pub const ANIM_TOGGLE: f32 = 0.16;
+
 /// 卡片圓角（舊版約 16px）。
 pub const RADIUS_CARD: CornerRadius = CornerRadius::same(16);
 /// EEW 資訊卡外框圓角（舊版 20px）。
@@ -196,4 +208,23 @@ pub fn visuals() -> Visuals {
     visuals.widgets.active.bg_fill = SURFACE.linear_multiply(1.5);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
     visuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_interpolates_endpoints_and_clamps() {
+        let a = Color32::from_rgb(0x20, 0x40, 0x60);
+        let b = Color32::from_rgb(0x80, 0xa0, 0xc0);
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        assert_eq!(mix(a, b, -1.0), a);
+        assert_eq!(mix(a, b, 2.0), b);
+        // 從透明淡入時，alpha 也要跟著過渡（預乘 alpha 的線性內插）。
+        let clear = Color32::TRANSPARENT;
+        let solid = Color32::from_rgba_unmultiplied(255, 255, 255, 0x20);
+        assert_eq!(mix(clear, solid, 0.5).a(), 0x10);
+    }
 }
