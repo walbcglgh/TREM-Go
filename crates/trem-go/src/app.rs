@@ -7,7 +7,7 @@ use crate::audio::{Audio, Clip};
 use crate::boxes;
 use crate::clf::ClfModel;
 use crate::clock;
-use crate::config::{Config, IdleMap};
+use crate::config::{sanitize_ui_scale, Config, IdleMap, UI_SCALE_MAX, UI_SCALE_MIN};
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
 use crate::estimate::{distance_km, epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
@@ -440,6 +440,7 @@ impl TremGo {
         if config.behavior.always_on_top {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
+        ctx.set_zoom_factor(sanitize_ui_scale(config.behavior.ui_scale));
 
         let wake = ctx.clone();
         let feed = Feed::spawn(move || wake.request_repaint());
@@ -2841,7 +2842,40 @@ impl TremGo {
         }
     }
 
-    /// 「一般」頁 —— 我的測站、地圖行為、系統。
+    /// 套用「字體大小」縮放（`egui` zoom factor，同時作用於主視窗與設定視窗），並處理快捷鍵。
+    fn update_ui_scale(&mut self, ctx: &egui::Context) {
+        let mut scale = sanitize_ui_scale(self.config.behavior.ui_scale);
+        let step = ctx.input(|input| {
+            if !input.modifiers.command {
+                return 0;
+            }
+            if input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals) {
+                1
+            } else if input.key_pressed(egui::Key::Minus) {
+                -1
+            } else {
+                0
+            }
+        });
+        let reset =
+            ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Num0));
+        if reset {
+            scale = 1.0;
+        } else if step != 0 {
+            scale = step_ui_scale(scale, step);
+        }
+        if (scale - self.config.behavior.ui_scale).abs() > f32::EPSILON {
+            self.config.behavior.ui_scale = scale;
+            if let Err(error) = self.config.save() {
+                log::warn!("字體大小設定儲存失敗：{error}");
+            }
+        }
+        if (ctx.zoom_factor() - scale).abs() > 1e-4 {
+            ctx.set_zoom_factor(scale);
+        }
+    }
+
+    /// 「一般」頁 —— 介面字體大小、我的測站、地圖行為、系統。
     fn settings_general(&mut self, ui: &mut Ui, changes: &mut SettingsChanges) {
         let current_id = self.config.location.station.trim().to_string();
         let here = self.configured_station().and_then(|station| {
@@ -2881,41 +2915,79 @@ impl TremGo {
         let here_multi = here.as_ref().is_some_and(|(.., multi)| *multi);
         let has_stations = !self.stations.is_empty();
 
+        // 「介面」：字體大小縮放放在一般頁第一個群組，方便長輩與家人快速找到。
+        let mut scale_changed = false;
+        settings_group(ui, "介面", |ui| {
+            let scale = sanitize_ui_scale(self.config.behavior.ui_scale);
+            settings_row_split(ui, false, "字體大小", None, |ui| {
+                // controls_ui 是 right_to_left 配置：先放右側元件，最後放最左側的「-」。
+                let mut next_scale = scale;
+                if (scale - 1.0).abs() > f32::EPSILON
+                    && setting_button(ui, "標準", false)
+                        .on_hover_text("恢復預設 100%")
+                        .clicked()
+                {
+                    next_scale = 1.0;
+                }
+                if setting_button_enabled(ui, "+", false, scale < UI_SCALE_MAX - 0.01)
+                    .on_hover_text("放大字體（Ctrl + 加號）")
+                    .clicked()
+                {
+                    next_scale = step_ui_scale(scale, 1);
+                }
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(52.0, 30.0), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", (next_scale * 100.0).round()),
+                    theme::body(14.0),
+                    SET_TEXT,
+                );
+                if setting_button_enabled(ui, "-", false, scale > UI_SCALE_MIN + 0.01)
+                    .on_hover_text("縮小字體（Ctrl + 減號）")
+                    .clicked()
+                {
+                    next_scale = step_ui_scale(scale, -1);
+                }
+                if (next_scale - scale).abs() > f32::EPSILON {
+                    self.config.behavior.ui_scale = next_scale;
+                    scale_changed = true;
+                }
+            });
+        });
+        if scale_changed {
+            changes.save = true;
+        }
+
         let mut picked_station: Option<String> = None;
         let picker_open = self.settings.station_picker_open;
-        settings_group(
-            ui,
-            "我的測站",
-            Some("主畫面右側的「即時地動資料」島卡固定顯示這個測站的即時震度與加速度。"),
-            |ui| {
-                settings_row_split(ui, picker_open && has_stations, "測站", None, |ui| {
-                    if has_stations {
-                        let resp = station_field_button(ui, &station_text, picker_open);
-                        if resp.clicked() {
-                            self.settings.station_picker_open = !picker_open;
-                            if self.settings.station_picker_open {
-                                self.settings.picker_city = here_city.clone();
-                                self.settings.picker_town =
-                                    if here_multi { here_town } else { None };
-                                self.settings.picker_scroll_once = true;
-                            }
+        settings_group(ui, "我的測站", |ui| {
+            settings_row_split(ui, picker_open && has_stations, "測站", None, |ui| {
+                if has_stations {
+                    let resp = station_field_button(ui, &station_text, picker_open);
+                    if resp.clicked() {
+                        self.settings.station_picker_open = !picker_open;
+                        if self.settings.station_picker_open {
+                            self.settings.picker_city = here_city.clone();
+                            self.settings.picker_town = if here_multi { here_town } else { None };
+                            self.settings.picker_scroll_once = true;
                         }
-                    } else {
-                        ui.label(
-                            RichText::new("測站清單載入中…")
-                                .font(theme::body(13.0))
-                                .color(SET_HINT),
-                        );
                     }
-                });
-                if picker_open && has_stations {
-                    picked_station = self.station_picker_inline(ui);
-                    if picked_station.is_some() {
-                        self.settings.station_picker_open = false;
-                    }
+                } else {
+                    ui.label(
+                        RichText::new("測站清單載入中…")
+                            .font(theme::body(13.0))
+                            .color(SET_HINT),
+                    );
                 }
-            },
-        );
+            });
+            if picker_open && has_stations {
+                picked_station = self.station_picker_inline(ui);
+                if picked_station.is_some() {
+                    self.settings.station_picker_open = false;
+                }
+            }
+        });
         if let Some(id) = picked_station {
             if self.config.location.station != id {
                 let code = self
@@ -2934,29 +3006,17 @@ impl TremGo {
 
         let mut idle_changed = false;
         let mut auto_changed = false;
-        settings_group(ui, "地圖", None, |ui| {
-            settings_row_split(
-                ui,
-                false,
-                "無地震時顯示",
-                Some("沒有地震預警、檢知或震度速報時，地圖上預設顯示的內容"),
-                |ui| {
-                    if setting_select_idle(ui, &mut self.config.behavior.idle_map) {
-                        idle_changed = true;
-                    }
-                },
-            );
-            settings_row_split(
-                ui,
-                true,
-                "自動縮放到事件",
-                Some("有地震預警、檢知或報告時，地圖自動移到相關區域"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.focus_map_when_eew) {
-                        auto_changed = true;
-                    }
-                },
-            );
+        settings_group(ui, "地圖", |ui| {
+            settings_row_split(ui, false, "無地震時顯示", None, |ui| {
+                if setting_select_idle(ui, &mut self.config.behavior.idle_map) {
+                    idle_changed = true;
+                }
+            });
+            settings_row_split(ui, true, "自動縮放到事件", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.focus_map_when_eew) {
+                    auto_changed = true;
+                }
+            });
         });
         if idle_changed {
             changes.save = true;
@@ -2974,36 +3034,24 @@ impl TremGo {
             }
         }
 
-        settings_group(ui, "系統", None, |ui| {
+        settings_group(ui, "系統", |ui| {
             let mut autostart_changed = false;
             let has_sub = self.config.behavior.start_with_system;
-            settings_row_split(
-                ui,
-                has_sub,
-                "開機時自動啟動",
-                Some("登入電腦後自動啟動 TREM-Go"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.start_with_system) {
-                        autostart_changed = true;
-                    }
-                },
-            );
+            settings_row_split(ui, has_sub, "開機時自動啟動", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.start_with_system) {
+                    autostart_changed = true;
+                }
+            });
             if autostart_changed {
                 changes.save = true;
                 changes.autostart = Some(self.config.behavior.start_with_system);
             }
             if self.config.behavior.start_with_system {
-                settings_row_split(
-                    ui,
-                    false,
-                    "開機啟動時顯示主視窗",
-                    Some("關閉時在背景啟動，可從系統匣開啟主視窗；不影響手動啟動"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.autostart_show_window) {
-                            changes.save = true;
-                        }
-                    },
-                );
+                settings_row_split(ui, false, "開機啟動時顯示主視窗", None, |ui| {
+                    if setting_switch(ui, &mut self.config.behavior.autostart_show_window) {
+                        changes.save = true;
+                    }
+                });
             }
         });
     }
@@ -3011,129 +3059,65 @@ impl TremGo {
     /// 「警報」頁 —— 跳出主視窗、子母畫面、視窗其他。
     fn settings_alerts(&mut self, ui: &mut Ui, changes: &mut SettingsChanges) {
         let mut saved = false;
-        settings_group(
-            ui,
-            "跳出主視窗",
-            Some("主視窗縮小或隱藏時，發生以下事件會把它叫回前景。"),
-            |ui| {
-                settings_row_split(
-                    ui,
-                    false,
-                    "地震預警",
-                    Some("收到地震預警或緊急地震速報時"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.focus_window_when_eew) {
-                            saved = true;
-                        }
-                    },
-                );
-                settings_row_split(
-                    ui,
-                    true,
-                    "地震檢知",
-                    Some("測站偵測到搖晃並達到音效門檻時"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.focus_window_when_detect) {
-                            saved = true;
-                        }
-                    },
-                );
-                settings_row_split(
-                    ui,
-                    true,
-                    "震度速報",
-                    Some("收到震度速報時"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.focus_window_when_shake) {
-                            saved = true;
-                        }
-                    },
-                );
-                settings_row_split(
-                    ui,
-                    true,
-                    "地震報告",
-                    Some("收到新的地震報告時"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.focus_window_when_report) {
-                            saved = true;
-                        }
-                    },
-                );
-            },
-        );
+        settings_group(ui, "跳出主視窗", |ui| {
+            settings_row_split(ui, false, "地震預警", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.focus_window_when_eew) {
+                    saved = true;
+                }
+            });
+            settings_row_split(ui, true, "地震檢知", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.focus_window_when_detect) {
+                    saved = true;
+                }
+            });
+            settings_row_split(ui, true, "震度速報", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.focus_window_when_shake) {
+                    saved = true;
+                }
+            });
+            settings_row_split(ui, true, "地震報告", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.focus_window_when_report) {
+                    saved = true;
+                }
+            });
+        });
 
-        settings_group(
-            ui,
-            "子母畫面",
-            Some("主視窗縮小或隱藏，而且正在地震預警或檢知時，用置頂小視窗顯示。預設開著。"),
-            |ui| {
-                settings_row_split(
-                    ui,
-                    false,
-                    "顯示子母畫面",
-                    Some("關掉之後不再跳出小視窗；若「跳出主視窗」有開，會改把主視窗叫回前景"),
-                    |ui| {
-                        if setting_switch(ui, &mut self.config.behavior.show_pip) {
-                            saved = true;
-                        }
-                    },
-                );
-            },
-        );
+        settings_group(ui, "子母畫面", |ui| {
+            settings_row_split(ui, false, "顯示子母畫面", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.show_pip) {
+                    saved = true;
+                }
+            });
+        });
 
-        settings_group(ui, "視窗其他", None, |ui| {
-            settings_row_split(
-                ui,
-                false,
-                "視窗總是置頂",
-                Some("主視窗固定顯示在其他視窗上方"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.always_on_top) {
-                        saved = true;
-                        let level = if self.config.behavior.always_on_top {
-                            WindowLevel::AlwaysOnTop
-                        } else {
-                            WindowLevel::Normal
-                        };
-                        self.ctx
-                            .send_viewport_cmd(ViewportCommand::WindowLevel(level));
-                    }
-                },
-            );
-            settings_row_split(
-                ui,
-                true,
-                "預警時暫時置頂",
-                Some("地震預警期間把主視窗置頂"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.always_on_top_when_eew) {
-                        saved = true;
-                    }
-                },
-            );
-            settings_row_split(
-                ui,
-                true,
-                "預警時閃爍工作列圖示",
-                Some("有新預警或預警升級時提醒注意"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.flash_window_when_eew) {
-                        saved = true;
-                    }
-                },
-            );
-            settings_row_split(
-                ui,
-                true,
-                "關閉視窗時縮到系統匣",
-                Some("按右上角關閉時改為隱藏主視窗"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.behavior.close_to_tray) {
-                        saved = true;
-                    }
-                },
-            );
+        settings_group(ui, "視窗其他", |ui| {
+            settings_row_split(ui, false, "視窗總是置頂", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.always_on_top) {
+                    saved = true;
+                    let level = if self.config.behavior.always_on_top {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    };
+                    self.ctx
+                        .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                }
+            });
+            settings_row_split(ui, true, "預警時暫時置頂", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.always_on_top_when_eew) {
+                    saved = true;
+                }
+            });
+            settings_row_split(ui, true, "預警時閃爍工作列圖示", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.flash_window_when_eew) {
+                    saved = true;
+                }
+            });
+            settings_row_split(ui, true, "關閉視窗時縮到系統匣", None, |ui| {
+                if setting_switch(ui, &mut self.config.behavior.close_to_tray) {
+                    saved = true;
+                }
+            });
         });
         if saved {
             changes.save = true;
@@ -3143,25 +3127,19 @@ impl TremGo {
     /// 「音效」頁 —— 三組共十個音效開關，各自附試聽。
     fn settings_audio(&mut self, ui: &mut Ui, changes: &mut SettingsChanges) {
         let mut saved = false;
-        settings_group(ui, "音效", None, |ui| {
-            settings_row_split(
-                ui,
-                false,
-                "播放音效",
-                Some("總開關；關閉後所有音效都不播放"),
-                |ui| {
-                    if setting_switch(ui, &mut self.config.audio.enabled) {
-                        saved = true;
-                    }
-                },
-            );
+        settings_group(ui, "音效", |ui| {
+            settings_row_split(ui, false, "播放音效", None, |ui| {
+                if setting_switch(ui, &mut self.config.audio.enabled) {
+                    saved = true;
+                }
+            });
         });
-        settings_group(ui, "地震預警", None, |ui| {
+        settings_group(ui, "地震預警", |ui| {
             if audio_row(
                 ui,
                 false,
                 "地震預警",
-                "收到地震預警時",
+                None,
                 &self.audio,
                 &mut self.config.audio.sound_eew,
                 Clip::Cwa,
@@ -3172,7 +3150,7 @@ impl TremGo {
                 ui,
                 true,
                 "緊急地震速報",
-                "預警升級為警報時",
+                Some("預警升級為警報時"),
                 &self.audio,
                 &mut self.config.audio.sound_eew2,
                 Clip::Alert,
@@ -3183,7 +3161,7 @@ impl TremGo {
                 ui,
                 true,
                 "預警更新",
-                "預警內容更新時",
+                None,
                 &self.audio,
                 &mut self.config.audio.sound_update,
                 Clip::Update,
@@ -3191,74 +3169,69 @@ impl TremGo {
                 saved = true;
             }
         });
-        settings_group(
-            ui,
-            "地震檢知",
-            Some("依全臺測站即時讀數觸發，同一場地震每個門檻只播一次。"),
-            |ui| {
-                if audio_row(
-                    ui,
-                    false,
-                    "檢知・弱",
-                    "測站偵測到搖晃",
-                    &self.audio,
-                    &mut self.config.audio.sound_shindo0,
-                    Clip::Shindo0,
-                ) {
-                    saved = true;
-                }
-                if audio_row(
-                    ui,
-                    true,
-                    "檢知・中",
-                    "測站震度 2 以上",
-                    &self.audio,
-                    &mut self.config.audio.sound_shindo1,
-                    Clip::Shindo1,
-                ) {
-                    saved = true;
-                }
-                if audio_row(
-                    ui,
-                    true,
-                    "檢知・強",
-                    "測站震度 4 以上",
-                    &self.audio,
-                    &mut self.config.audio.sound_shindo2,
-                    Clip::Shindo2,
-                ) {
-                    saved = true;
-                }
-                if audio_row(
-                    ui,
-                    true,
-                    "加速度・中",
-                    "測站加速度超過 8 gal",
-                    &self.audio,
-                    &mut self.config.audio.sound_pga1,
-                    Clip::Pga1,
-                ) {
-                    saved = true;
-                }
-                if audio_row(
-                    ui,
-                    true,
-                    "加速度・強",
-                    "測站加速度超過 200 gal",
-                    &self.audio,
-                    &mut self.config.audio.sound_pga2,
-                    Clip::Pga2,
-                ) {
-                    saved = true;
-                }
-            },
-        );
-        settings_group(ui, "報告", None, |ui| {
+        settings_group(ui, "地震檢知", |ui| {
+            if audio_row(
+                ui,
+                false,
+                "檢知・弱",
+                Some("測站偵測到搖晃"),
+                &self.audio,
+                &mut self.config.audio.sound_shindo0,
+                Clip::Shindo0,
+            ) {
+                saved = true;
+            }
+            if audio_row(
+                ui,
+                true,
+                "檢知・中",
+                Some("測站震度 2 以上"),
+                &self.audio,
+                &mut self.config.audio.sound_shindo1,
+                Clip::Shindo1,
+            ) {
+                saved = true;
+            }
+            if audio_row(
+                ui,
+                true,
+                "檢知・強",
+                Some("測站震度 4 以上"),
+                &self.audio,
+                &mut self.config.audio.sound_shindo2,
+                Clip::Shindo2,
+            ) {
+                saved = true;
+            }
+            if audio_row(
+                ui,
+                true,
+                "加速度・中",
+                Some("測站加速度超過 8 gal"),
+                &self.audio,
+                &mut self.config.audio.sound_pga1,
+                Clip::Pga1,
+            ) {
+                saved = true;
+            }
+            if audio_row(
+                ui,
+                true,
+                "加速度・強",
+                Some("測站加速度超過 200 gal"),
+                &self.audio,
+                &mut self.config.audio.sound_pga2,
+                Clip::Pga2,
+            ) {
+                saved = true;
+            }
+        });
+        settings_group(ui, "報告", |ui| {
             if audio_row(
                 ui,
                 false,
                 "震度速報",
-                "收到震度速報或長週期地震動時",
+                None,
                 &self.audio,
                 &mut self.config.audio.sound_palert,
                 Clip::Intensity,
@@ -3269,7 +3242,7 @@ impl TremGo {
                 ui,
                 true,
                 "地震報告",
-                "收到地震報告時",
+                None,
                 &self.audio,
                 &mut self.config.audio.sound_report,
                 Clip::Report,
@@ -3332,88 +3305,71 @@ impl TremGo {
             }
         };
 
-        settings_group(
-            ui,
-            "版本",
-            Some("新版本只會在按下「下載」後才下載，不會在背景自動更新。"),
-            |ui| {
-                settings_row_split(ui, false, "目前版本", None, |ui| {
-                    let label = if checking {
-                        "檢查中…"
-                    } else {
-                        "檢查更新"
-                    };
-                    if setting_button_enabled(ui, label, false, !checking).clicked() {
-                        check_clicked = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("v{current}"))
-                            .font(theme::body(13.5))
-                            .color(SET_MUTED),
-                    );
-                });
-                let version_options = match &state {
-                    UpdateState::Available { versions, selected } if versions.len() > 1 => {
-                        Some((versions, selected.clone()))
-                    }
-                    _ => None,
+        settings_group(ui, "版本", |ui| {
+            settings_row_split(ui, false, "目前版本", None, |ui| {
+                let label = if checking {
+                    "檢查中…"
+                } else {
+                    "檢查更新"
                 };
-                if let Some((versions, selected)) = version_options {
-                    let mut chosen = selected;
-                    settings_row_split(
-                        ui,
-                        true,
-                        "下載版本",
-                        Some("預設為最新版，可改選想安裝的版本"),
-                        |ui| {
-                            let options: Vec<(String, String)> = versions
-                                .iter()
-                                .enumerate()
-                                .map(|(index, version)| {
-                                    (version.clone(), version_option_label(version, index == 0))
-                                })
-                                .collect();
-                            if setting_dropdown(
-                                ui,
-                                egui::Id::unique("settings-update-version-popup"),
-                                216.0,
-                                &options,
-                                &mut chosen,
-                            ) {
-                                picked = Some(chosen.clone());
-                            }
-                        },
-                    );
+                if setting_button_enabled(ui, label, false, !checking).clicked() {
+                    check_clicked = true;
                 }
-                settings_row_split(ui, true, "更新狀態", Some(status.as_str()), |ui| {
-                    if can_restart && setting_button(ui, "立即重新啟動", false).clicked() {
-                        restart = true;
-                    }
-                    if can_download {
-                        if setting_button(ui, "下載", false).clicked() {
-                            download = true;
-                        }
-                        if setting_button(ui, "不要", false).clicked() {
-                            dismiss = true;
-                        }
+                ui.label(
+                    RichText::new(format!("v{current}"))
+                        .font(theme::body(13.5))
+                        .color(SET_MUTED),
+                );
+            });
+            let version_options = match &state {
+                UpdateState::Available { versions, selected } if versions.len() > 1 => {
+                    Some((versions, selected.clone()))
+                }
+                _ => None,
+            };
+            if let Some((versions, selected)) = version_options {
+                let mut chosen = selected;
+                settings_row_split(ui, true, "下載版本", None, |ui| {
+                    let options: Vec<(String, String)> = versions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, version)| {
+                            (version.clone(), version_option_label(version, index == 0))
+                        })
+                        .collect();
+                    if setting_dropdown(
+                        ui,
+                        egui::Id::unique("settings-update-version-popup"),
+                        216.0,
+                        &options,
+                        &mut chosen,
+                    ) {
+                        picked = Some(chosen.clone());
                     }
                 });
-            },
-        );
+            }
+            settings_row_split(ui, true, "更新狀態", Some(status.as_str()), |ui| {
+                if can_restart && setting_button(ui, "立即重新啟動", false).clicked() {
+                    restart = true;
+                }
+                if can_download {
+                    if setting_button(ui, "下載", false).clicked() {
+                        download = true;
+                    }
+                    if setting_button(ui, "不要", false).clicked() {
+                        dismiss = true;
+                    }
+                }
+            });
+        });
 
         let mut auto_restart = self.config.update.auto_restart;
-        settings_group(ui, "套用更新", None, |ui| {
-            settings_row_split(
-                ui,
-                false,
-                "下載完成後自動重新啟動",
-                Some("沒有地震事件時自動重新啟動以套用更新；關閉則等下次開啟程式時套用"),
-                |ui| {
-                    if setting_switch(ui, &mut auto_restart) {
-                        changes.save = true;
-                    }
-                },
-            );
+        settings_group(ui, "套用更新", |ui| {
+            settings_row_split(ui, false, "下載完成後自動重新啟動", None, |ui| {
+                if setting_switch(ui, &mut auto_restart) {
+                    changes.save = true;
+                }
+            });
         });
         self.config.update.auto_restart = auto_restart;
 
@@ -3478,7 +3434,7 @@ impl TremGo {
         let platform = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
         let mut open_github = false;
 
-        settings_group(ui, "版本", None, |ui| {
+        settings_group(ui, "版本", |ui| {
             settings_row_split(ui, false, "目前版本", None, |ui| {
                 ui.label(
                     RichText::new(format!("v{version}"))
@@ -3521,29 +3477,24 @@ impl TremGo {
             );
         });
 
-        settings_group(
-            ui,
-            "資料來源",
-            Some("TREM-Go 是非官方軟體，實際資訊以交通部中央氣象署發布為準。"),
-            |ui| {
-                settings_row_split(ui, false, "地震預警、地震報告", None, |ui| {
-                    ui.label(
-                        RichText::new("交通部中央氣象署")
-                            .font(theme::body(13.0))
-                            .color(SET_MUTED),
-                    );
-                });
-                settings_row_split(ui, true, "即時測站、震度速報", None, |ui| {
-                    ui.label(
-                        RichText::new("ExpTech Studio（TREM 測站網）")
-                            .font(theme::body(13.0))
-                            .color(SET_MUTED),
-                    );
-                });
-            },
-        );
+        settings_group(ui, "資料來源", |ui| {
+            settings_row_split(ui, false, "地震預警、地震報告", None, |ui| {
+                ui.label(
+                    RichText::new("交通部中央氣象署")
+                        .font(theme::body(13.0))
+                        .color(SET_MUTED),
+                );
+            });
+            settings_row_split(ui, true, "即時測站、震度速報", None, |ui| {
+                ui.label(
+                    RichText::new("ExpTech Studio（TREM 測站網）")
+                        .font(theme::body(13.0))
+                        .color(SET_MUTED),
+                );
+            });
+        });
 
-        settings_group(ui, "連結", None, |ui| {
+        settings_group(ui, "連結", |ui| {
             settings_row_split(ui, false, "原始碼與問題回報", None, |ui| {
                 if setting_link_button(ui, "GitHub").clicked() {
                     open_github = true;
@@ -3558,7 +3509,7 @@ impl TremGo {
             });
         });
 
-        settings_group(ui, "還原", None, |ui| {
+        settings_group(ui, "還原", |ui| {
             let confirm = self.settings.confirm_reset;
             settings_row_split(
                 ui,
@@ -4065,6 +4016,7 @@ impl TremGo {
 
 impl eframe::App for TremGo {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.update_ui_scale(ui.ctx());
         self.pump();
         let signals = self.board.expire(self.now_ms());
         self.handle_signals(signals);
@@ -4877,8 +4829,8 @@ fn settings_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 設定頁的一個分組：小標題 + 圓角卡片 + 說明文字（對應 TREM-Lite `.settings-group`）。
-fn settings_group(ui: &mut Ui, title: &str, note: Option<&str>, add: impl FnOnce(&mut Ui)) {
+/// 設定頁的一個分組：小標題 + 圓角卡片（不放底部小字備註，保持介面乾淨）。
+fn settings_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.add_space(4.0);
@@ -4902,13 +4854,6 @@ fn settings_group(ui: &mut Ui, title: &str, note: Option<&str>, add: impl FnOnce
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             add(ui);
         });
-    if let Some(note) = note {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(note).font(theme::body(12.5)).color(SET_HINT));
-        });
-    }
     ui.add_space(24.0);
 }
 
@@ -5453,14 +5398,14 @@ fn audio_row(
     ui: &mut Ui,
     divider: bool,
     label: &str,
-    hint: &str,
+    hint: Option<&str>,
     audio: &Audio,
     value: &mut bool,
     clip: Clip,
 ) -> bool {
     let mut changed = false;
     let mut preview = false;
-    settings_row_split(ui, divider, label, Some(hint), |ui| {
+    settings_row_split(ui, divider, label, hint, |ui| {
         if setting_switch(ui, value) {
             changed = true;
         }
@@ -5722,6 +5667,13 @@ fn eew_header_height(has_current: bool) -> f32 {
     }
 }
 
+/// 以 10% 步距調整介面縮放並收斂在合法範圍內（消除浮點誤差，避免累積出 1.2000001 這類值）。
+fn step_ui_scale(current: f32, direction: i32) -> f32 {
+    let base = sanitize_ui_scale(current);
+    let next = ((base + direction as f32 * 0.1) * 10.0).round() / 10.0;
+    sanitize_ui_scale(next)
+}
+
 /// 報告卡總高度（含選取時展開的按鈕列）。
 fn report_card_height(featured: bool, selected: bool) -> f32 {
     let body_h = if featured {
@@ -5857,6 +5809,16 @@ mod tests {
             0
         };
         (rows, body_bottom - body_top)
+    }
+
+    #[test]
+    fn ui_scale_steps_by_ten_percent_and_stays_in_range() {
+        assert!((step_ui_scale(1.0, 1) - 1.1).abs() < 1e-6);
+        assert!((step_ui_scale(1.1, 1) - 1.2).abs() < 1e-6);
+        assert!((step_ui_scale(1.1, -1) - 1.0).abs() < 1e-6);
+        assert_eq!(step_ui_scale(UI_SCALE_MAX, 1), UI_SCALE_MAX);
+        assert_eq!(step_ui_scale(UI_SCALE_MIN, -1), UI_SCALE_MIN);
+        assert!((step_ui_scale(f32::NAN, 1) - 1.1).abs() < 1e-6);
     }
 
     #[test]

@@ -15,6 +15,23 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+/// 介面字體縮放比例下限與上限（1.0 = 100%）。
+pub const UI_SCALE_MIN: f32 = 0.8;
+pub const UI_SCALE_MAX: f32 = 2.0;
+
+/// 把介面縮放比例收斂到合法範圍（0.8–2.0），非數值退回 1.0。
+pub fn sanitize_ui_scale(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
 /// 沒有地震事件佔據地圖時，地圖上顯示的內容（TREM-Lite `idle-map`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum IdleMap {
@@ -117,6 +134,9 @@ pub struct BehaviorConfig {
     pub start_with_system: bool,
     /// 開機啟動時顯示主視窗（對應 `autostart-show-window`）。
     pub autostart_show_window: bool,
+    /// 字體與介面整體縮放比例（1.0 = 100%，範圍 0.8–2.0）。
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
 }
 
 /// 更新用的 minisign 公鑰（base64）。
@@ -185,6 +205,7 @@ impl Default for BehaviorConfig {
             close_to_tray: true,
             start_with_system: true,
             autostart_show_window: false,
+            ui_scale: 1.0,
         }
     }
 }
@@ -271,6 +292,7 @@ impl Config {
         if self.location.area.trim().is_empty() {
             self.location.area = DEFAULT_STATION_AREA.to_string();
         }
+        self.behavior.ui_scale = sanitize_ui_scale(self.behavior.ui_scale);
         self
     }
 
@@ -351,5 +373,16 @@ mod tests {
             .normalize();
         assert_eq!(parsed.location.station, DEFAULT_STATION_ID);
         assert_eq!(parsed.location_code(), Some(717));
+    }
+
+    #[test]
+    fn ui_scale_defaults_and_clamps() {
+        assert_eq!(Config::default().behavior.ui_scale, 1.0);
+        let parsed: Config = toml::from_str("[behavior]\n").expect("應該能解析");
+        assert_eq!(parsed.behavior.ui_scale, 1.0);
+        assert_eq!(sanitize_ui_scale(0.3), UI_SCALE_MIN);
+        assert_eq!(sanitize_ui_scale(9.0), UI_SCALE_MAX);
+        assert_eq!(sanitize_ui_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_ui_scale(f32::INFINITY), 1.0);
     }
 }
