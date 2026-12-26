@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "trem-cli"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "clap",
  "reqwest",
@@ -4813,7 +4813,7 @@ dependencies = [
 
 [[package]]
 name = "trem-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4830,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "trem-go"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",

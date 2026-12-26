@@ -2124,11 +2124,6 @@ impl TremGo {
 
                 // 3) 即時地動資料島 —— 固定顯示「我的測站」。
                 self.paint_station_island(&mut col, col_w);
-                // 地震報告收起來時，在下方補上 TREM-Lite 風格的 level／trigger 摘要盒；
-                // 報告展開時只留「即時地動資料」卡。
-                if !self.reports_expanded {
-                    self.paint_rts_info(&mut col, col_w);
-                }
             });
 
         if toggle {
@@ -2434,63 +2429,6 @@ impl TremGo {
             id.as_str(),
             theme::body(10.5),
             theme::FAINT,
-        );
-    }
-
-    /// 「即時地動資料」下方的 RTS 摘要盒 —— 對齊 TREM-Lite `.legacy-rts-info`：
-    /// 兩列 key/value（`level` 搖晃程度、`trigger` 觸發測站數），小圓角深色底。
-    /// 展開地震報告清單時不畫（見 [`Self::right_islands`]）。
-    fn paint_rts_info(&self, ui: &mut Ui, width: f32) {
-        const BOX_W: f32 = 96.0;
-        const BOX_H: f32 = 44.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BOX_H), Sense::hover());
-        let card = Rect::from_min_size(rect.min, Vec2::new(BOX_W.min(rect.width()), BOX_H));
-        let painter = ui.painter();
-        painter.rect_filled(
-            card,
-            CornerRadius::same(10),
-            Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 242),
-        );
-        painter.rect_stroke(
-            card,
-            CornerRadius::same(10),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-            egui::StrokeKind::Inside,
-        );
-        let label_font = theme::body(11.0);
-        let value_font = theme::bold(11.5);
-        let trigger_color = if self.rts_info.trigger > 0 {
-            theme::EEW_WARN
-        } else {
-            theme::TEXT
-        };
-        let draw_row = |label: &str, value: String, color: Color32, y: f32| {
-            painter.text(
-                pos2(card.min.x + 10.0, y),
-                Align2::LEFT_CENTER,
-                label,
-                label_font.clone(),
-                theme::FAINT,
-            );
-            painter.text(
-                pos2(card.max.x - 10.0, y),
-                Align2::RIGHT_CENTER,
-                value,
-                value_font.clone(),
-                color,
-            );
-        };
-        draw_row(
-            "level",
-            self.rts_info.level.to_string(),
-            theme::TEXT,
-            card.min.y + 13.0,
-        );
-        draw_row(
-            "trigger",
-            self.rts_info.trigger.to_string(),
-            trigger_color,
-            card.min.y + 31.0,
         );
     }
 
@@ -3681,37 +3619,101 @@ impl TremGo {
         picked
     }
 
-    /// 左上角的主頁（房子）與設定（齒輪）圓形按鈕。
+    /// 左上角的主頁（房子）與設定（齒輪）圓形按鈕，以及右邊的 RTS 摘要卡。
     fn top_left(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("top-left"))
             .anchor(Align2::LEFT_TOP, Vec2::new(EDGE, EDGE))
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    let home = circle_button(ui, "");
-                    paint_home_icon(ui.painter(), home.rect.center(), theme::TEXT);
-                    let tip = if self.focus_locked {
-                        "回到臺灣全圖並恢復自動對焦（目前手動鎖定中）"
-                    } else {
-                        "主頁：回到臺灣全圖"
-                    };
-                    if home.on_hover_text(tip).clicked() {
-                        self.fit_taiwan();
-                    }
-                    ui.add_space(10.0);
-                    let gear = circle_button(ui, "");
-                    paint_gear_icon(ui.painter(), gear.rect.center(), theme::TEXT);
-                    if gear.on_hover_text("設定").clicked() {
-                        if self.settings.open {
-                            ctx.send_viewport_cmd_to(
-                                settings_viewport_id(),
-                                ViewportCommand::Focus,
-                            );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
+                        let home = circle_button(ui, "");
+                        paint_home_icon(ui.painter(), home.rect.center(), theme::TEXT);
+                        let tip = if self.focus_locked {
+                            "回到臺灣全圖並恢復自動對焦（目前手動鎖定中）"
                         } else {
-                            self.settings.open = true;
+                            "主頁：回到臺灣全圖"
+                        };
+                        if home.on_hover_text(tip).clicked() {
+                            self.fit_taiwan();
                         }
-                    }
+                        let gear = circle_button(ui, "");
+                        paint_gear_icon(ui.painter(), gear.rect.center(), theme::TEXT);
+                        if gear.on_hover_text("設定").clicked() {
+                            if self.settings.open {
+                                ctx.send_viewport_cmd_to(
+                                    settings_viewport_id(),
+                                    ViewportCommand::Focus,
+                                );
+                            } else {
+                                self.settings.open = true;
+                            }
+                        }
+                    });
+                    self.paint_rts_hud(ui);
                 });
             });
+    }
+
+    /// 首頁／設定按鈕右邊的 RTS 摘要卡（`level` 整體搖晃程度、`trigger` 觸發測站數）。
+    ///
+    /// 高度與左邊兩顆圓鈕（40 + 10 + 40 = 90）一致、底色相同，上下緣對齊；
+    /// 兩欄各自置中對齊、中間細線分隔，不再靠左標籤＋靠右數字的不對稱排列。
+    fn paint_rts_hud(&self, ui: &mut Ui) {
+        const CARD_W: f32 = 120.0;
+        const CARD_H: f32 = 90.0;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(22), theme::SURFACE);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(22),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+            egui::StrokeKind::Inside,
+        );
+
+        painter.vline(
+            rect.center().x,
+            (rect.min.y + 22.0)..=(rect.max.y - 22.0),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+        );
+
+        let level_color = match self.rts_info.level {
+            0..=2 => theme::TEXT,
+            3..=4 => theme::EEW_WARN,
+            _ => theme::ALERT,
+        };
+        let trigger_color = if self.rts_info.trigger > 0 {
+            theme::EEW_WARN
+        } else {
+            theme::TEXT
+        };
+        let columns = [
+            ("level", self.rts_info.level.to_string(), level_color),
+            ("trigger", self.rts_info.trigger.to_string(), trigger_color),
+        ];
+        for (index, (label, value, color)) in columns.iter().enumerate() {
+            let cx = rect.min.x + 30.0 + index as f32 * 60.0;
+            painter.text(
+                pos2(cx, rect.min.y + 26.0),
+                Align2::CENTER_CENTER,
+                *label,
+                theme::body(11.5),
+                theme::fade(theme::TEXT, 0.78),
+            );
+            let (text, font) =
+                fit_text(painter, value, theme::bold, &[24.0, 22.0, 20.0, 18.0], 50.0);
+            painter.text(
+                pos2(cx, rect.min.y + 59.0),
+                Align2::CENTER_CENTER,
+                text,
+                font,
+                *color,
+            );
+        }
+        let _ =
+            response.on_hover_text("level：全臺即時地動整體搖晃程度\ntrigger：目前觸發的測站數");
     }
 
     /// 左下角的時間 —— 重播時顯示重播時鐘（黃色），回到即時就恢復白字。
@@ -5269,7 +5271,30 @@ fn audio_row(
     changed
 }
 
-/// 右緣地震報告島的一列：最新一筆用大字卡（featured），其餘用精簡卡。
+/// 從報告 `loc` 取出「位於」後面的簡短震央地名（概念同 TREM-Lite `extractLocation`）。
+///
+/// 例如 `"臺東縣政府東北方 24.8 公里 (位於臺東縣近海)"` → `"臺東縣近海"`。
+/// 同時相容全形括號 `（位於…）` 與冒號 `位於:xxx`／`位於：xxx`；
+/// 找不到「位於」時退回 `loc` 第一個空白或右括號前的文字。
+fn short_location(loc: &str) -> String {
+    let raw = match loc.find("位於") {
+        Some(idx) => &loc[idx + "位於".len()..],
+        None => loc,
+    };
+    let raw = raw.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
+    let end = raw
+        .find(|c: char| c.is_whitespace() || c == ')' || c == '）')
+        .unwrap_or(raw.len());
+    let short = raw[..end].trim();
+    if short.is_empty() {
+        loc.trim().to_string()
+    } else {
+        short.to_string()
+    }
+}
+
+/// 右緣地震報告島的一列：最新一筆用稍大的卡片（featured），其餘用標準卡，
+/// 兩者共用同一套欄位位置（左上地名、右上時間、下方規模與深度）。
 /// 平時整張卡片都可點（不疊 hover 按鈕，避免誤觸報告／重播）；
 /// 被選取顯示在地圖上的卡片下方會多出「報告／重播」動作列。
 fn report_drawer_item(
@@ -5282,10 +5307,11 @@ fn report_drawer_item(
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
-    let body_h = if featured { 112.0 } else { 64.0 };
+    let body_h = if featured { 88.0 } else { 68.0 };
     let footer_h = if selected { 38.0 } else { 0.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::click());
+    let response = response.on_hover_text(item.loc.as_str());
     let body = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + body_h));
     let painter = ui.painter().with_clip_rect(rect);
     let radius = CornerRadius::same(12);
@@ -5308,165 +5334,121 @@ fn report_drawer_item(
     };
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
 
-    if featured {
-        let badge_side = 60.0;
-        let badge = Rect::from_min_size(
-            pos2(body.min.x + 12.0, body.min.y + 12.0),
-            Vec2::splat(badge_side),
-        );
-        painter.rect_filled(
-            badge,
-            CornerRadius::same(12),
-            theme::INTENSITY[level as usize],
-        );
-        painter.text(
-            badge.center(),
-            Align2::CENTER_CENTER,
-            theme::intensity_label(level),
-            theme::bold(34.0),
-            theme::intensity_text_color(level),
-        );
-
-        let left = badge.max.x + 12.0;
-        let right = body.max.x - 12.0;
-        painter.text(
-            pos2(left, body.min.y + 32.0),
-            Align2::LEFT_CENTER,
-            format!("M{:.1}", item.mag),
-            theme::bold(26.0),
-            theme::TEXT,
-        );
-        // 「最新」標籤：列表照時間新到舊排，第一張卡標出來讓順序一眼可讀。
-        let pill_font = theme::bold(10.5);
-        let pill_text_w = painter
-            .layout_no_wrap("最新".to_string(), pill_font.clone(), theme::WAVE_P)
-            .size()
-            .x;
-        let pill = Rect::from_min_size(
-            pos2(right - pill_text_w - 16.0, body.min.y + 22.0),
-            Vec2::new(pill_text_w + 16.0, 20.0),
-        );
-        painter.rect_filled(
-            pill,
-            CornerRadius::same(10),
-            Color32::from_rgba_unmultiplied(0x66, 0xbb, 0xff, 0x2c),
-        );
-        painter.text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            "最新",
-            pill_font,
-            theme::WAVE_P,
-        );
-        let meta = format!(
-            "{} · 深度 {:.1} km",
-            clock::format_short(item.time),
-            item.depth
-        );
-        let (meta, meta_font) = fit_text(
-            &painter,
-            &meta,
-            theme::body,
-            &[12.0, 11.5, 11.0, 10.5],
-            (right - left).max(0.0),
-        );
-        painter.text(
-            pos2(left, body.min.y + 62.0),
-            Align2::LEFT_CENTER,
-            meta,
-            meta_font,
-            theme::MUTED,
-        );
-
-        // 地點橫跨整張卡片，不再被規模擠到截斷。
-        let loc_max_w = (body.width() - 28.0).max(0.0);
-        let (loc, loc_font) = fit_text(
-            &painter,
-            item.loc.as_str(),
-            theme::bold,
-            &[17.0, 16.0, 15.0, 14.0, 13.0, 12.0],
-            loc_max_w,
-        );
-        painter.text(
-            pos2(body.min.x + 14.0, body.max.y - 22.0),
-            Align2::LEFT_CENTER,
-            loc,
-            loc_font,
-            theme::TEXT,
-        );
+    let (badge_side, badge_radius, badge_font, loc_sizes, time_size, mag_size, depth_size): (
+        f32,
+        u8,
+        f32,
+        &[f32],
+        f32,
+        f32,
+        f32,
+    ) = if featured {
+        (
+            58.0,
+            13,
+            32.0,
+            &[19.0, 18.0, 17.0, 16.0, 15.0, 14.0],
+            12.0,
+            22.0,
+            13.0,
+        )
     } else {
-        let badge_side = 44.0;
-        let badge = Rect::from_center_size(
-            pos2(body.min.x + 12.0 + badge_side / 2.0, body.center().y),
-            Vec2::splat(badge_side),
-        );
-        painter.rect_filled(
-            badge,
-            CornerRadius::same(10),
-            theme::INTENSITY[level as usize],
-        );
-        painter.text(
-            badge.center(),
-            Align2::CENTER_CENTER,
-            theme::intensity_label(level),
-            theme::bold(22.0),
-            theme::intensity_text_color(level),
-        );
+        (
+            46.0,
+            10,
+            23.0,
+            &[15.5, 15.0, 14.5, 14.0, 13.0, 12.0],
+            11.5,
+            16.0,
+            11.5,
+        )
+    };
 
-        let left = badge.max.x + 10.0;
-        let right = body.max.x - 12.0;
-        let content_w = (right - left).max(0.0);
+    let badge = Rect::from_center_size(
+        pos2(body.min.x + 12.0 + badge_side / 2.0, body.center().y),
+        Vec2::splat(badge_side),
+    );
+    painter.rect_filled(
+        badge,
+        CornerRadius::same(badge_radius),
+        theme::INTENSITY[level as usize],
+    );
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        theme::intensity_label(level),
+        theme::bold(badge_font),
+        theme::intensity_text_color(level),
+    );
 
-        // 地點單獨佔一整行，字級自動縮到放得下為止。
-        let (loc, loc_font) = fit_text(
-            &painter,
-            item.loc.as_str(),
-            theme::bold,
-            &[14.5, 14.0, 13.5, 13.0, 12.5, 12.0, 11.0],
-            content_w,
-        );
-        painter.text(
-            pos2(left, body.min.y + 21.0),
-            Align2::LEFT_CENTER,
-            loc,
-            loc_font,
-            theme::TEXT,
-        );
+    let left = badge.max.x + if featured { 13.0 } else { 11.0 };
+    let right = body.max.x - 12.0;
+    let content_w = (right - left).max(0.0);
+    let row1_y = body.center().y - if featured { 14.0 } else { 12.0 };
+    let row2_y = body.center().y + if featured { 16.0 } else { 14.0 };
 
-        // 第二行：左邊時間與深度、右邊規模。
-        let mag_font = theme::bold(14.5);
-        let mag_text = format!("M{:.1}", item.mag);
-        let mag_w = painter
-            .layout_no_wrap(mag_text.clone(), mag_font.clone(), theme::TEXT)
-            .size()
-            .x;
-        painter.text(
-            pos2(right, body.min.y + 44.0),
-            Align2::RIGHT_CENTER,
-            mag_text,
-            mag_font,
-            theme::TEXT,
-        );
-        let meta = format!(
-            "{} · 深度 {:.1} km",
-            clock::format_short(item.time),
-            item.depth
-        );
-        let (meta, meta_font) = fit_text(
-            &painter,
-            &meta,
-            theme::body,
-            &[11.5, 11.0, 10.5, 10.0],
-            (content_w - mag_w - 8.0).max(0.0),
-        );
-        painter.text(
-            pos2(left, body.min.y + 44.0),
-            Align2::LEFT_CENTER,
-            meta,
-            meta_font,
-            theme::MUTED,
-        );
-    }
+    // 第一行：左邊簡短震央地名（位於…），右邊時間。
+    let time_text = clock::format_short(item.time);
+    let time_font = theme::body(time_size);
+    let time_w = painter
+        .layout_no_wrap(time_text.clone(), time_font.clone(), theme::MUTED)
+        .size()
+        .x;
+    painter.text(
+        pos2(right, row1_y),
+        Align2::RIGHT_CENTER,
+        time_text,
+        time_font,
+        theme::MUTED,
+    );
+
+    let loc_short = short_location(&item.loc);
+    let (loc, loc_font) = fit_text(
+        &painter,
+        &loc_short,
+        theme::bold,
+        loc_sizes,
+        (content_w - time_w - 10.0).max(0.0),
+    );
+    painter.text(
+        pos2(left, row1_y),
+        Align2::LEFT_CENTER,
+        loc,
+        loc_font,
+        theme::TEXT,
+    );
+
+    // 第二行：左邊規模 M 與深度，依序排開。
+    let mag_font = theme::bold(mag_size);
+    let mag_text = format!("M{:.1}", item.mag);
+    let mag_w = painter
+        .layout_no_wrap(mag_text.clone(), mag_font.clone(), theme::TEXT)
+        .size()
+        .x;
+    painter.text(
+        pos2(left, row2_y),
+        Align2::LEFT_CENTER,
+        mag_text,
+        mag_font,
+        theme::TEXT,
+    );
+
+    let depth_gap = if featured { 12.0 } else { 10.0 };
+    let depth_min = (depth_size - 1.5).max(10.0);
+    let (depth, depth_font) = fit_text(
+        &painter,
+        &format!("深度 {:.1} km", item.depth),
+        theme::body,
+        &[depth_size, depth_size - 0.75, depth_min],
+        (content_w - mag_w - depth_gap).max(0.0),
+    );
+    painter.text(
+        pos2(left + mag_w + depth_gap, row2_y),
+        Align2::LEFT_CENTER,
+        depth,
+        depth_font,
+        theme::MUTED,
+    );
 
     let mut action: Option<ReportRowAction> = None;
     if selected {
@@ -5541,5 +5523,30 @@ mod tests {
         assert_eq!(shake_level(points.into_iter()), 5);
         assert_eq!(shake_level([(121.0, 23.0, 0.0_f32)].into_iter()), 0);
         assert_eq!(shake_level([(121.0, 23.0, f32::NAN)].into_iter()), 0);
+    }
+
+    #[test]
+    fn short_location_extracts_epicenter_name() {
+        assert_eq!(
+            short_location("臺東縣政府東北方 24.8 公里 (位於臺東縣近海)"),
+            "臺東縣近海"
+        );
+        assert_eq!(
+            short_location("花蓮縣政府北北東方 33.1 公里 (位於:花蓮縣近海)"),
+            "花蓮縣近海"
+        );
+        assert_eq!(
+            short_location("臺東縣太麻里鄉東方 5.2 公里 （位於：臺東縣太麻里鄉）"),
+            "臺東縣太麻里鄉"
+        );
+        assert_eq!(short_location("臺灣東部海域"), "臺灣東部海域");
+        assert_eq!(
+            short_location("雲林縣政府東南東方  23.2  公里 (位於雲林縣古坑鄉)"),
+            "雲林縣古坑鄉"
+        );
+        assert_eq!(
+            short_location("臺灣東南部海域  10.0 公里"),
+            "臺灣東南部海域"
+        );
     }
 }
