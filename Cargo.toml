@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/trem-core", "crates/trem-cli", "crates/trem-go"]
 
 [workspace.package]
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 # egui / eframe 0.38 整個家族都要求 1.95 以上，宣告低於它們沒有意義。
 rust-version = "1.95"
@@ -50,6 +50,8 @@ notify-rust = "4.19"
 # 桌面整合：TOML 設定檔、設定目錄、單一實例、開機自啟、日誌。
 toml = { version = "1", features = ["serde"] }
 dirs = "7"
+# 系統中文字型檔用唯讀 memory-map 載入（不複製進私有堆）；本來就是 tract 的相依，不增加新套件。
+memmap2 = "0.9"
 single-instance = "0.3"
 auto-launch = "0.6"
 log = "0.4"

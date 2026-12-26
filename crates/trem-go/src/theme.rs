@@ -146,17 +146,18 @@ pub const RADIUS_ITEM: CornerRadius = CornerRadius::same(12);
 /// 震度色塊圓角。
 pub const RADIUS_BADGE: CornerRadius = CornerRadius::same(10);
 
-/// 字體名稱 —— 對應 [`crate::fonts`] 載入的字型。
+/// 字體名稱 —— 對應 `main.rs` 的 `install_fonts` 註冊的字型。
 pub const FONT_LATO: &str = "lato";
 pub const FONT_LATO_BOLD: &str = "lato-bold";
-pub const FONT_HUNINN: &str = "jf-open-huninn";
+pub const FONT_SYSTEM_CJK: &str = "system-cjk";
+pub const FONT_SYSTEM_CJK_BOLD: &str = "system-cjk-bold";
 
-/// 內文用 Lato（拉丁字母與數字），中文自動 fallback 到 jf open 粉圓。
+/// 內文用 Lato（拉丁字母與數字），中文自動 fallback 到系統中文字型。
 pub fn body(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// 粗體 —— 拉丁字母與數字用 Lato Bold，中文 fallback 到 jf open 粉圓。
+/// 粗體 —— 拉丁字母與數字用 Lato Bold，中文 fallback 到系統中文字型（粗體）。
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FONT_LATO_BOLD.into()))
 }

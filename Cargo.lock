@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "trem-cli"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "clap",
  "reqwest",
@@ -4813,7 +4813,7 @@ dependencies = [
 
 [[package]]
 name = "trem-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4830,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "trem-go"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",
@@ -4840,6 +4840,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "log",
+ "memmap2",
  "minisign-verify",
  "notify-rust",
  "reqwest",
