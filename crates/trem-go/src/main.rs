@@ -698,6 +698,7 @@ mod tests {
             }
             let offset = base + header_len + body.len();
             records.extend_from_slice(tag);
+            push_u32(&mut records, 0); // checkSum：測試字型不需要校驗和，但欄位必須佔滿 16 bytes
             push_u32(&mut records, u32::try_from(offset).unwrap());
             push_u32(&mut records, u32::try_from(data.len()).unwrap());
             body.extend_from_slice(data);
