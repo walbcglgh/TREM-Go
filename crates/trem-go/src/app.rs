@@ -1981,7 +1981,7 @@ impl TremGo {
                         ui.set_width(SIDE_WIDTH - 32.0);
                         let content_height = (observed.len() as f32 * 28.0 - 4.0).max(0.0);
                         let budget = ui.available_height() - after_eew_reserve - 66.0;
-                        let max_height = budget.max(0.0).min(168.0).min(content_height);
+                        let max_height = budget.clamp(0.0, 168.0).min(content_height);
                         egui::ScrollArea::vertical()
                             .id_salt("observed-intensity")
                             .max_height(max_height)
