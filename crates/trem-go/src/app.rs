@@ -50,7 +50,7 @@ const REPORT_BAR_H: f32 = 32.0;
 /// 右欄島卡之間的垂直間距。
 const COLUMN_GAP: f32 = 6.0;
 /// 收合預覽報告卡之間的垂直間距。
-const PREVIEW_GAP: f32 = 6.0;
+const PREVIEW_GAP: f32 = 5.0;
 /// 報告卡主體高度（大卡／標準卡）與選取展開按鈕列高度。
 const REPORT_CARD_FEATURED_H: f32 = 88.0;
 const REPORT_CARD_STD_H: f32 = 64.0;
@@ -1983,11 +1983,16 @@ impl TremGo {
                         .font(theme::bold(14.0))
                         .color(theme::TEXT),
                 );
-                ui.add_space(5.0);
+                ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(theme::SURFACE_VARIANT)
                     .corner_radius(theme::RADIUS_INNER)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 6,
+                        bottom: 4,
+                    })
                     .show(ui, |ui| {
                         ui.set_width(SIDE_WIDTH - 32.0);
                         egui::ScrollArea::vertical()
@@ -2335,7 +2340,7 @@ impl TremGo {
             }
         }
         if !self.board.active().is_empty() && self.clf_probs.is_some() {
-            after_cards_h += 107.0; // clf_card 實際約 105
+            after_cards_h += 110.0; // clf_card 實際約 108
             after_count += 1.0;
         }
         if self.board.active().is_empty() && self.shake.is_some() {
@@ -2417,7 +2422,7 @@ impl TremGo {
 
             // 10 級機率堆疊條。
             let width = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 12.0), Sense::hover());
             let painter = ui.painter().with_clip_rect(rect);
             let mut x = rect.min.x;
             for (level, probability) in probs.iter().enumerate() {
@@ -5731,9 +5736,9 @@ const OBS_ROW_H: f32 = 24.0;
 const OBS_ROW_GAP: f32 = 4.0;
 const OBS_ROW_STRIDE: f32 = OBS_ROW_H + OBS_ROW_GAP;
 const OBS_MAX_ROWS: usize = 5;
-/// 「最大觀測震度」區段非列表部分高度上限：外層上下 margin 各 4（8）＋ 標題約 18 ＋ 間距 5 ＋
-/// 內框上下 margin 各 6（12）＝ 43px，另加 2px 字體度量安全餘量。
-const OBS_SECTION_CHROME_H: f32 = 45.0;
+/// 「最大觀測震度」區段非列表部分高度上限：外層上下 margin 各 4（8）＋ 標題約 17 ＋ 間距 4 ＋
+/// 內框 margin 上 6 下 4（10）＝ 39px，另加 2px 字體度量安全餘量。
+const OBS_SECTION_CHROME_H: f32 = 41.0;
 
 /// 指定筆數下、最多 5 整列的列表高度上限。
 fn observed_list_height_cap(count: usize) -> f32 {
@@ -5813,7 +5818,7 @@ mod tests {
         let mut after_cards_h = wave_count.min(2) as f32 * 80.0;
         let mut after_count = wave_count.min(2) as f32;
         if has_clf {
-            after_cards_h += 107.0;
+            after_cards_h += 110.0;
             after_count += 1.0;
         }
         if has_shake {
@@ -5832,7 +5837,7 @@ mod tests {
         } else {
             0.0
         };
-        let obs_section_h = if list_h > 0.0 { 43.0 + list_h } else { 0.0 };
+        let obs_section_h = if list_h > 0.0 { 39.0 + list_h } else { 0.0 };
         let top_used = before_h + obs_section_h + actual_after_h;
 
         let (_, bar_top, station_top, body_top, body_bottom) =
