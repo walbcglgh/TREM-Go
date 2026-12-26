@@ -17,6 +17,7 @@ mod feed;
 mod geo;
 mod map;
 mod ml;
+mod png;
 mod rts_audio;
 mod theme;
 mod travel;
@@ -34,29 +35,107 @@ const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
+/// 截圖模式的預設等待時間（毫秒）：讓字型、地圖圖磚與報告有時間畫出來。
+const SCREENSHOT_DELAY_MS: u64 = 1500;
+
+/// 截圖模式參數（`--screenshot <檔案>`，可搭配 `--screenshot-delay <毫秒>`）。
+struct ScreenshotArgs {
+    path: std::path::PathBuf,
+    delay: std::time::Duration,
+}
+
+/// 在命令列參數中找 `--flag 值` 或 `--flag=值`；重複指定視為錯誤。
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String> {
+    let prefix = format!("{flag}=");
+    let mut found = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let value = if arg == flag {
+            let Some(value) = args.get(index + 1) else {
+                return Err(format!("{flag} 缺少參數值"));
+            };
+            index += 2;
+            Some(value.as_str())
+        } else if let Some(value) = arg.strip_prefix(&prefix) {
+            index += 1;
+            Some(value)
+        } else {
+            index += 1;
+            None
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        if found.replace(value).is_some() {
+            return Err(format!("{flag} 重複指定"));
+        }
+    }
+    Ok(found)
+}
+
+/// 解析截圖模式參數；沒給 `--screenshot` 時回傳 `None`（一般啟動）。
+fn parse_screenshot_args(args: &[String]) -> Result<Option<ScreenshotArgs>, String> {
+    let Some(path) = arg_value(args, "--screenshot")? else {
+        return Ok(None);
+    };
+    if path.is_empty() {
+        return Err("--screenshot 需要檔案路徑".to_string());
+    }
+    let delay_ms = match arg_value(args, "--screenshot-delay")? {
+        Some(text) => text
+            .parse::<u64>()
+            .map_err(|_| format!("--screenshot-delay 需要非負整數毫秒，收到「{text}」"))?,
+        None => SCREENSHOT_DELAY_MS,
+    };
+    Ok(Some(ScreenshotArgs {
+        path: std::path::PathBuf::from(path),
+        delay: std::time::Duration::from_millis(delay_ms),
+    }))
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let args: Vec<String> = std::env::args().collect();
+    let screenshot = match parse_screenshot_args(&args) {
+        Ok(screenshot) => screenshot,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let screenshot_mode = screenshot.is_some();
+
     // 只允許一個實例：Linux 用 abstract unix socket、Windows 用 mutex、
-    // macOS 用 flock。guard 要留到程式結束。
-    let Some(_instance) = acquire_instance() else {
+    // macOS 用 flock。guard 要留到程式結束。截圖模式短暫開窗、不寫設定，
+    // 不搶單一實例鎖，可以邊開著 TREM-Go 邊截圖。
+    let _instance: Option<SingleInstance> = if screenshot_mode {
+        None
+    } else {
+        acquire_instance()
+    };
+    if !screenshot_mode && _instance.is_none() {
         eprintln!("TREM-Go 已經在執行了。");
         return Ok(());
-    };
+    }
 
     let config = config::Config::load();
-    // 先記住執行檔路徑，再套用先前下載好的更新（驗簽、解壓、換執行檔）。
-    // 換成功後立刻重新啟動，讓新版執行檔真正生效。
-    update::remember_current_exe();
-    if update::apply_staged(&config.update) {
-        update::restart();
+    // 截圖模式只讀設定、不改系統狀態：不套用更新、不重啟、不動開機自啟。
+    if !screenshot_mode {
+        // 先記住執行檔路徑，再套用先前下載好的更新（驗簽、解壓、換執行檔）。
+        // 換成功後立刻重新啟動，讓新版執行檔真正生效。
+        update::remember_current_exe();
+        if update::apply_staged(&config.update) {
+            update::restart();
+        }
+        apply_autostart(config.behavior.start_with_system);
     }
-    apply_autostart(config.behavior.start_with_system);
 
     // 從登入啟動項目（帶 `--start`）且沒開「開機啟動時顯示主視窗」時，
     // 先在背景縮到系統匣；更新重啟（`--restarted`）不算登入啟動。
-    let args: Vec<String> = std::env::args().collect();
-    let initial_hidden = args.iter().any(|arg| arg == "--start")
+    let initial_hidden = !screenshot_mode
+        && args.iter().any(|arg| arg == "--start")
         && !args.iter().any(|arg| arg == update::RESTART_ARG)
         && !config.behavior.autostart_show_window;
 
@@ -95,7 +174,10 @@ fn main() -> eframe::Result<()> {
                     .text_styles
                     .insert(egui::TextStyle::Small, theme::body(12.0));
             });
-            let app = app::TremGo::new(&cc.egui_ctx, config, initial_hidden)?;
+            let mut app = app::TremGo::new(&cc.egui_ctx, config, initial_hidden)?;
+            if let Some(screenshot) = screenshot {
+                app.schedule_screenshot(screenshot.path, screenshot.delay);
+            }
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
@@ -880,6 +962,58 @@ mod tests {
         let partial = [(u32::from('地'), 3)];
         let ttc = build_ttc(&[(400, "Latin Only", &partial)]);
         assert_eq!(pick_face_index(&ttc, &["Latin Only"], false, None), None);
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn screenshot_args_parse_path_and_delay() {
+        let parsed = parse_screenshot_args(&args(&["trem-go", "--screenshot", "out.png"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.path, std::path::PathBuf::from("out.png"));
+        assert_eq!(
+            parsed.delay,
+            std::time::Duration::from_millis(SCREENSHOT_DELAY_MS)
+        );
+
+        let parsed = parse_screenshot_args(&args(&[
+            "trem-go",
+            "--screenshot=shot.png",
+            "--screenshot-delay=250",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.path, std::path::PathBuf::from("shot.png"));
+        assert_eq!(parsed.delay, std::time::Duration::from_millis(250));
+
+        assert!(parse_screenshot_args(&args(&["trem-go", "--start"]))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn screenshot_args_reject_missing_or_invalid_values() {
+        assert!(parse_screenshot_args(&args(&["trem-go", "--screenshot"])).is_err());
+        assert!(parse_screenshot_args(&args(&["trem-go", "--screenshot="])).is_err());
+        assert!(parse_screenshot_args(&args(&[
+            "trem-go",
+            "--screenshot",
+            "out.png",
+            "--screenshot-delay",
+            "abc",
+        ]))
+        .is_err());
+        assert!(parse_screenshot_args(&args(&[
+            "trem-go",
+            "--screenshot",
+            "a.png",
+            "--screenshot",
+            "b.png",
+        ]))
+        .is_err());
     }
 
     #[test]

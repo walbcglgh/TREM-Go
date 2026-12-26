@@ -354,6 +354,13 @@ fn settings_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("trem-settings")
 }
 
+/// 截圖模式的工作：等畫面穩定後擷取整個視窗，存成 PNG 後自動關閉程式。
+struct ScreenshotJob {
+    path: std::path::PathBuf,
+    deadline: std::time::Instant,
+    requested: bool,
+}
+
 /// 主應用程式。
 pub struct TremGo {
     ctx: egui::Context,
@@ -446,6 +453,8 @@ pub struct TremGo {
     requested_reports: HashMap<String, u64>,
     /// 閒置模式上次自動對焦過的報告編號。
     focused_report: Option<String>,
+    /// 截圖模式（`--screenshot`）的工作；平常為 `None`。
+    screenshot: Option<ScreenshotJob>,
 }
 
 impl TremGo {
@@ -533,7 +542,56 @@ impl TremGo {
             report_fit_pending: false,
             requested_reports: HashMap::new(),
             focused_report: None,
+            screenshot: None,
         })
+    }
+
+    /// 啟用截圖模式：等 `delay` 讓字型、地圖與報告穩定後擷取視窗，存成 PNG 並關閉程式。
+    pub fn schedule_screenshot(&mut self, path: std::path::PathBuf, delay: std::time::Duration) {
+        self.screenshot = Some(ScreenshotJob {
+            path,
+            deadline: std::time::Instant::now() + delay,
+            requested: false,
+        });
+        // 平常的更新節奏是 1 秒一次，這裡直接要求在等待時間到點時重繪，截圖不必多等一輪。
+        self.ctx.request_repaint_after(delay);
+    }
+
+    /// 截圖模式每幀檢查：時間到就請 egui 擷取目前視窗，收到像素後寫檔並關閉。
+    ///
+    /// 截圖模式會跳過縮到系統匣與自動重啟更新，確保存完檔一定結束程式。
+    fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.screenshot else {
+            return;
+        };
+        if job.requested {
+            // 擷取一直沒回來（例如視窗被最小化或繪圖後端失敗）時的保底：直接關閉，不要卡住。
+            if std::time::Instant::now() >= job.deadline + std::time::Duration::from_secs(10) {
+                log::error!("截圖逾時，關閉程式");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
+        if std::time::Instant::now() < job.deadline {
+            return;
+        }
+        job.requested = true;
+        let path = job.path.clone();
+        let ctx = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let [width, height] = image.size();
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for pixel in image.pixels() {
+                rgb.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
+            }
+            let png = crate::png::encode_rgb(width as u32, height as u32, &rgb);
+            match std::fs::write(&path, png) {
+                Ok(()) => log::info!("截圖已儲存：{}（{width}×{height}）", path.display()),
+                Err(error) => log::error!("截圖寫入失敗（{}）：{error}", path.display()),
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+        });
     }
 
     /// 右側島狀欄（報告、即時地動資料與事件卡）佔據的右緣寬度。
@@ -975,7 +1033,10 @@ impl TremGo {
 
     /// 更新已就緒且安靜時自動重新啟動（TREM-Lite `update.ts`）。
     fn check_update_restart(&mut self) {
-        if self.update_state.staged().is_none() || !self.config.update.auto_restart {
+        if self.screenshot.is_some()
+            || self.update_state.staged().is_none()
+            || !self.config.update.auto_restart
+        {
             return;
         }
         self.ctx
@@ -4142,9 +4203,10 @@ impl eframe::App for TremGo {
         self.pump();
         let signals = self.board.expire(self.now_ms());
         self.handle_signals(signals);
+        self.handle_screenshot(ui.ctx());
 
-        // 系統匣要在事件迴圈跑起來之後建立（macOS 的限制）。
-        if !self.tray_checked {
+        // 系統匣要在事件迴圈跑起來之後建立（macOS 的限制）；截圖模式短暫開窗就結束，不需要系統匣。
+        if !self.tray_checked && self.screenshot.is_none() {
             self.tray_checked = true;
             match Tray::new() {
                 Ok(tray) => self.tray = Some(tray),
@@ -4164,8 +4226,9 @@ impl eframe::App for TremGo {
             None => {}
         }
 
-        // 關閉按鈕：依設定縮到系統匣，而不是直接結束。
-        if self.config.behavior.close_to_tray
+        // 關閉按鈕：依設定縮到系統匣，而不是直接結束（截圖模式例外，存完檔要直接結束）。
+        if self.screenshot.is_none()
+            && self.config.behavior.close_to_tray
             && ui.ctx().input(|input| input.viewport().close_requested())
         {
             self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
