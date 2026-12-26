@@ -45,6 +45,8 @@ const REPORT_DRAWER_WIDTH: f32 = SIDE_WIDTH;
 /// 報告收合時的小箭頭按鈕邊長。
 /// 「即時地動資料」島卡的高度。
 const STATION_CARD_H: f32 = 114.0;
+/// 報告明細記憶體快取上限（份）。
+const REPORT_DETAIL_CAP: usize = 64;
 /// 自動對焦的最大縮放（避免小震剛發生時放大過頭）。
 const FOCUS_MAX_ZOOM: f32 = 360.0;
 /// RTS 觸發後讓閒置報告讓位的毫秒數（TREM-Lite `15000`）。
@@ -741,7 +743,7 @@ impl TremGo {
                 FeedMessage::Stations(records) => self.set_stations(records),
                 FeedMessage::Reports(list) => self.reports = list,
                 FeedMessage::ReportDetail(detail) => {
-                    self.report_details.insert(detail.id.clone(), *detail);
+                    self.cache_report_detail(*detail);
                     self.revision += 1;
                 }
                 FeedMessage::Failed { what, reason } => {
@@ -998,6 +1000,10 @@ impl TremGo {
             return;
         }
         let now = clock::now_millis();
+        if self.requested_reports.len() > 256 {
+            self.requested_reports
+                .retain(|_, at| now.saturating_sub(*at) < 20_000);
+        }
         if self
             .requested_reports
             .get(id)
@@ -1007,6 +1013,26 @@ impl TremGo {
         }
         self.requested_reports.insert(id.to_string(), now);
         self.feed.fetch_report(id.to_string());
+    }
+
+    /// 寫入報告明細快取並限制筆數：每份明細有數百個鄉鎮 BTreeMap，
+    /// 長時間運轉不能無限累積；超過上限時淘汰發震時間最舊且非當前選取的一筆。
+    fn cache_report_detail(&mut self, report: Report) {
+        self.report_details.insert(report.id.clone(), report);
+        while self.report_details.len() > REPORT_DETAIL_CAP {
+            let oldest = self
+                .report_details
+                .iter()
+                .filter(|(id, _)| self.selected_report.as_deref() != Some(id.as_str()))
+                .min_by_key(|(_, detail)| detail.time)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    self.report_details.remove(&id);
+                }
+                None => break,
+            }
+        }
     }
 
     /// 點報告卡片：把這筆報告的震央與鄉鎮震度點放到地圖上，並平滑移動視角過去檢視。
@@ -1144,7 +1170,7 @@ impl TremGo {
                         self.reports.push(row);
                     }
                     self.reports.sort_by_key(|a| std::cmp::Reverse(a.time));
-                    self.report_details.insert(report.id.clone(), report);
+                    self.cache_report_detail(report);
                     if is_new {
                         self.play_clip(Clip::Report);
                         self.focused_report = None;
@@ -1715,7 +1741,8 @@ impl TremGo {
 
     /// 把各測站的即時震度聚合到鄉鎮，取每個鄉鎮的最高級數，由高到低排序。
     fn observed_intensity(&self) -> Vec<Observed> {
-        let mut best: HashMap<(String, String), u8> = HashMap::new();
+        // 先用借用字串當鍵，最後輸出前才配置 `String`，避免每幀複製上百個縣市鄉鎮名。
+        let mut best: HashMap<(&str, &str), u8> = HashMap::new();
         for station in &self.stations {
             let Some((county, town)) = &station.place else {
                 continue;
@@ -1727,7 +1754,7 @@ impl TremGo {
             if level == 0 {
                 continue;
             }
-            let entry = best.entry((county.clone(), town.clone())).or_insert(0);
+            let entry = best.entry((county.as_str(), town.as_str())).or_insert(0);
             if level > *entry {
                 *entry = level;
             }
@@ -1735,8 +1762,8 @@ impl TremGo {
         let mut list: Vec<Observed> = best
             .into_iter()
             .map(|((county, town), level)| Observed {
-                county,
-                town,
+                county: county.to_string(),
+                town: town.to_string(),
                 level,
             })
             .collect();
@@ -1750,7 +1777,7 @@ impl TremGo {
     }
 
     /// EEW 資訊卡 —— 版面對齊舊版 `HomeView.vue` 的 `.home-info-box`。
-    fn eew_card(&self, ui: &mut Ui) {
+    fn eew_card(&self, ui: &mut Ui, after_eew_reserve: f32) {
         egui::Frame::new()
             .fill(theme::SURFACE)
             .corner_radius(theme::RADIUS_BOX)
@@ -1761,7 +1788,7 @@ impl TremGo {
                 self.eew_header(ui);
                 let observed = self.observed_intensity();
                 if !observed.is_empty() {
-                    self.observed_section(ui, &observed);
+                    self.observed_section(ui, &observed, after_eew_reserve);
                 }
             });
     }
@@ -1930,7 +1957,11 @@ impl TremGo {
     }
 
     /// 「最大觀測震度」區塊 —— 舊版 `.intensity`。
-    fn observed_section(&self, ui: &mut Ui, observed: &[Observed]) {
+    ///
+    /// 清單高度依上方事件卡群（`top_ui`）剩餘空間動態計算，並扣掉後續
+    /// 「所在地預估／ML／震度速報」卡需要的 `after_eew_reserve`，上限 168px。
+    /// 這樣無論清單有幾筆鄉鎮都不會把下面的地震報告與即時地動資料擠出視窗。
+    fn observed_section(&self, ui: &mut Ui, observed: &[Observed], after_eew_reserve: f32) {
         egui::Frame::new()
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
@@ -1948,13 +1979,13 @@ impl TremGo {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(SIDE_WIDTH - 32.0);
-                        let content_height = observed.len() as f32 * 28.0 - 4.0;
-                        let max_height = (ui.ctx().content_rect().height() - 400.0)
-                            .clamp(112.0, 480.0)
-                            .min(content_height);
+                        let content_height = (observed.len() as f32 * 28.0 - 4.0).max(0.0);
+                        let budget = ui.available_height() - after_eew_reserve - 66.0;
+                        let max_height = budget.max(0.0).min(168.0).min(content_height);
                         egui::ScrollArea::vertical()
                             .id_salt("observed-intensity")
                             .max_height(max_height)
+                            .min_scrolled_height(0.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -1984,16 +2015,6 @@ impl TremGo {
             .replay
             .as_ref()
             .and_then(|replay| replay.report_id.clone());
-        let items: Vec<ReportListItem> = self
-            .reports
-            .iter()
-            .filter(|item| match replay_start {
-                Some(start) => item.time < start || replay_id.as_deref() == Some(item.id.as_str()),
-                None => true,
-            })
-            .take(60)
-            .cloned()
-            .collect();
 
         let mut toggle = false;
         let mut action: Option<(String, ReportRowAction)> = None;
@@ -2010,12 +2031,25 @@ impl TremGo {
                 );
                 col.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
 
-                // 1) 狀態與地震事件卡。
-                self.right_event_cards(&mut col);
+                // 1) 上方事件卡群放在固定高度的槽位裡：「最大觀測震度」依槽位剩餘
+                //    空間縮放（見 `observed_section`），絕不往下推擠報告區與測站島。
+                let expanded = self.reports_expanded;
+                let min_body_h = if expanded { 120.0 } else { 152.0 };
+                let top_h =
+                    (col.available_height() - 36.0 - STATION_CARD_H - min_body_h - 24.0).max(80.0);
+                let (top_rect, _) =
+                    col.allocate_exact_size(Vec2::new(col_w, top_h), Sense::hover());
+                {
+                    let mut top_ui = col.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(top_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    top_ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                    self.right_event_cards(&mut top_ui);
+                }
 
-                // 2) 地震報告：永遠顯示「地震報告」標題列與右側角括號箭頭（<／>）。
-                //    預設預覽最近 3 筆卡片；點標題列或箭頭展開完整捲動清單。
-                //    卡片直接浮在地圖上，沒有大底板，標題列不顯示筆數。
+                // 2) 地震報告標題列：永遠顯示標題與右側角括號箭頭（<／>），不顯示筆數。
                 let (bar, bar_resp) =
                     col.allocate_exact_size(Vec2::new(col_w, 36.0), Sense::click());
                 let bar_bg = if bar_resp.hovered() {
@@ -2039,7 +2073,7 @@ impl TremGo {
                     theme::TEXT,
                 );
                 let chevron_center = pos2(bar.max.x - 20.0, bar.center().y);
-                let (chev_dir, chev_tip) = if self.reports_expanded {
+                let (chev_dir, chev_tip) = if expanded {
                     (ChevronDir::Right, "收合地震報告")
                 } else {
                     (ChevronDir::Left, "展開地震報告")
@@ -2057,24 +2091,58 @@ impl TremGo {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(chev_tip);
 
-                if items.is_empty() {
-                    let (empty, _) =
-                        col.allocate_exact_size(Vec2::new(col_w, 52.0), Sense::hover());
-                    col.painter().rect_filled(
-                        empty,
-                        CornerRadius::same(12),
-                        Color32::from_rgb(0x29, 0x29, 0x29),
+                // 3) 下方報告內容槽位與即時地動資料槽位用絕對範圍切分：
+                //    測站島固定在右欄底部，報告內容只用中間的槽位，永不重疊或被推出視窗。
+                let station_top = (rect.bottom() - STATION_CARD_H).max(bar.max.y + 8.0);
+                let body_top = bar.max.y + 8.0;
+                let body_bottom = (station_top - 8.0).max(body_top);
+                let body_rect =
+                    Rect::from_min_max(pos2(col_left, body_top), pos2(col_right, body_bottom));
+                let station_rect = Rect::from_min_max(
+                    pos2(col_left, station_top),
+                    pos2(col_right, station_top + STATION_CARD_H),
+                );
+
+                // 借用報告列資料，不再每幀複製 60 筆 `ReportListItem`（含各兩個 `String`）。
+                let items: Vec<&ReportListItem> = self
+                    .reports
+                    .iter()
+                    .filter(|item| match replay_start {
+                        Some(start) => {
+                            item.time < start || replay_id.as_deref() == Some(item.id.as_str())
+                        }
+                        None => true,
+                    })
+                    .take(60)
+                    .collect();
+
+                {
+                    let mut body_ui = col.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(body_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
-                    col.painter().text(
-                        empty.center(),
-                        Align2::CENTER_CENTER,
-                        "載入地震報告中…",
-                        theme::body(13.0),
-                        theme::MUTED,
-                    );
-                } else if self.reports_expanded {
-                    let max_scroll_h = (col.available_height() - STATION_CARD_H - 16.0).max(100.0);
-                    col.scope(|ui| {
+                    body_ui.set_clip_rect(body_rect);
+                    body_ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+
+                    if items.is_empty() {
+                        let empty_h = 52.0f32.min(body_rect.height());
+                        let empty = Rect::from_min_size(body_rect.min, Vec2::new(col_w, empty_h));
+                        body_ui.painter().rect_filled(
+                            empty,
+                            CornerRadius::same(12),
+                            Color32::from_rgb(0x29, 0x29, 0x29),
+                        );
+                        if body_rect.height() >= 20.0 {
+                            body_ui.painter().text(
+                                empty.center(),
+                                Align2::CENTER_CENTER,
+                                "載入地震報告中…",
+                                theme::body(13.0),
+                                theme::MUTED,
+                            );
+                        }
+                    } else if expanded {
                         let mut style = egui::style::ScrollStyle::floating();
                         style.bar_width = 6.0;
                         style.floating_width = 4.0;
@@ -2082,20 +2150,20 @@ impl TremGo {
                         style.dormant_handle_opacity = 0.0;
                         style.active_handle_opacity = 0.5;
                         style.interact_handle_opacity = 0.9;
-                        ui.spacing_mut().scroll = style;
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        body_ui.spacing_mut().scroll = style;
                         ScrollArea::vertical()
                             .id_salt("reports-island-scroll")
-                            .max_height(max_scroll_h)
+                            .max_height(body_rect.height())
+                            .min_scrolled_height(0.0)
                             .auto_shrink([false, true])
                             .animated(true)
                             .wheel_scroll_multiplier(Vec2::new(1.0, 2.4))
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                             )
-                            .show(ui, |ui| {
+                            .show(&mut body_ui, |ui| {
                                 ui.set_width(col_w);
-                                for (index, item) in items.iter().enumerate() {
+                                for (index, &item) in items.iter().enumerate() {
                                     let replaying = replay_id.as_deref() == Some(item.id.as_str());
                                     let selected =
                                         self.selected_report.as_deref() == Some(item.id.as_str());
@@ -2107,23 +2175,49 @@ impl TremGo {
                                     }
                                 }
                             });
-                    });
-                } else {
-                    // 預覽：直接排最近 3 筆（第一筆大卡片，其餘精簡卡），間距沿用右欄統一的 8px。
-                    for (index, item) in items.iter().take(3).enumerate() {
-                        let replaying = replay_id.as_deref() == Some(item.id.as_str());
-                        let selected = self.selected_report.as_deref() == Some(item.id.as_str());
-                        let featured = index == 0 && self.shake.is_none();
-                        if let Some(kind) =
-                            report_drawer_item(&mut col, item, featured, selected, replaying, now)
-                        {
-                            action = Some((item.id.clone(), kind));
+                    } else {
+                        // 預覽：只畫在槽位裡放得下的卡片（最多 3 筆，第一筆稍大），間距 8px。
+                        body_ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        let mut used_h = 0.0f32;
+                        for (index, &item) in items.iter().take(3).enumerate() {
+                            let replaying = replay_id.as_deref() == Some(item.id.as_str());
+                            let selected =
+                                self.selected_report.as_deref() == Some(item.id.as_str());
+                            let featured = index == 0 && self.shake.is_none();
+                            let card_h = if featured { 88.0 } else { 68.0 }
+                                + if selected { 38.0 } else { 0.0 };
+                            let next_h = if index == 0 {
+                                card_h
+                            } else {
+                                used_h + 8.0 + card_h
+                            };
+                            if index > 0 && next_h > body_rect.height() + 0.5 {
+                                break;
+                            }
+                            used_h = next_h;
+                            if let Some(kind) = report_drawer_item(
+                                &mut body_ui,
+                                item,
+                                featured,
+                                selected,
+                                replaying,
+                                now,
+                            ) {
+                                action = Some((item.id.clone(), kind));
+                            }
                         }
                     }
                 }
 
-                // 3) 即時地動資料島 —— 固定顯示「我的測站」。
-                self.paint_station_island(&mut col, col_w);
+                // 4) 即時地動資料島 —— 固定顯示「我的測站」，永遠貼在右欄底部。
+                {
+                    let mut station_ui = col.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(station_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    self.paint_station_island(&mut station_ui, col_w);
+                }
             });
 
         if toggle {
@@ -2168,7 +2262,34 @@ impl TremGo {
         if restart {
             update::restart();
         }
-        self.eew_card(ui);
+
+        // 計算排在 `eew_card` 之後的卡片總高度（含間距），讓「最大觀測震度」清單
+        // 只用它們剩下的空間，不會長到把後面卡片推出事件卡區域。
+        let spacing = ui.spacing().item_spacing.y;
+        let mut after_h = 0.0f32;
+        let mut after_count = 0.0f32;
+        let mut estimates = 0usize;
+        for eew in self.board.active().iter() {
+            if estimates >= 2 {
+                break;
+            }
+            if self.local_estimate(eew, now).is_some() {
+                after_h += 80.0; // wave_timer_card 固定高度 80
+                after_count += 1.0;
+                estimates += 1;
+            }
+        }
+        if !self.board.active().is_empty() && self.clf_probs.is_some() {
+            after_h += 120.0; // clf_card 實際約 110
+            after_count += 1.0;
+        }
+        if self.board.active().is_empty() && self.shake.is_some() {
+            after_h += 130.0; // shake_card 實際約 115
+            after_count += 1.0;
+        }
+        after_h += after_count * spacing;
+
+        self.eew_card(ui, after_h);
         // 所在地預估卡：一場預警一張（最多兩張，避免溢出畫面）。
         let multiple = self.board.active().len() > 1;
         let mut shown = 0;

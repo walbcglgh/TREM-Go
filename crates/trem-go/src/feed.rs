@@ -86,6 +86,8 @@ pub struct Feed {
     tx: Sender<FeedMessage>,
     handle: tokio::runtime::Handle,
     wake: Wake,
+    /// 共用的 HTTP 客戶端：共用連線池、TLS session 與根憑證設定，不必每次重抓明細都重建。
+    http: reqwest::Client,
 }
 
 impl Feed {
@@ -97,6 +99,10 @@ impl Feed {
         let (tx, rx) = mpsc::channel();
         let (commands, command_rx) = unbounded_channel();
         let wake: Wake = Arc::new(wake);
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_default();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -105,9 +111,12 @@ impl Feed {
         let handle = runtime.handle().clone();
         let thread_tx = tx.clone();
         let thread_wake = Arc::clone(&wake);
+        let thread_http = http.clone();
         std::thread::Builder::new()
             .name("trem-feed".to_string())
-            .spawn(move || runtime.block_on(run(&thread_tx, &thread_wake, command_rx)))
+            .spawn(move || {
+                runtime.block_on(run(thread_http, &thread_tx, &thread_wake, command_rx));
+            })
             .expect("無法啟動背景執行緒");
         Self {
             rx,
@@ -115,6 +124,7 @@ impl Feed {
             tx,
             handle,
             wake,
+            http,
         }
     }
 
@@ -140,10 +150,8 @@ impl Feed {
     pub fn fetch_report(&self, id: String) {
         let tx = self.tx.clone();
         let wake = Arc::clone(&self.wake);
+        let http = self.http.clone();
         self.handle.spawn(async move {
-            let Ok(http) = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() else {
-                return;
-            };
             match fetch_one_report(&http, &id).await {
                 Ok(report) => {
                     let _ = tx.send(FeedMessage::ReportDetail(Box::new(report)));
@@ -156,19 +164,12 @@ impl Feed {
 }
 
 /// 饋送主迴圈：即時串流與重播之間切換。
-async fn run(tx: &Sender<FeedMessage>, wake: &Wake, mut commands: UnboundedReceiver<FeedCommand>) {
-    let http = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
-        Ok(http) => http,
-        Err(error) => {
-            let _ = tx.send(FeedMessage::Failed {
-                what: "HTTP 客戶端",
-                reason: error.to_string(),
-            });
-            wake();
-            return;
-        }
-    };
-
+async fn run(
+    http: reqwest::Client,
+    tx: &Sender<FeedMessage>,
+    wake: &Wake,
+    mut commands: UnboundedReceiver<FeedCommand>,
+) {
     fetch_stations(&http, tx).await;
     fetch_reports(&http, tx).await;
     wake();

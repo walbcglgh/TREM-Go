@@ -77,6 +77,7 @@ fn main() -> eframe::Result<()> {
         "TREM-Go",
         options,
         Box::new(move |cc| {
+            cc.egui_ctx.add_plugin(FontAtlasWidthPlugin);
             install_fonts(&cc.egui_ctx);
             // 明確鎖定深色主題，否則系統是淺色時 egui 的視窗會用淺色 widgets。
             cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -162,6 +163,25 @@ fn apply_autostart(enabled: bool) {
 /// 註冊字型。
 ///
 /// Lato 排拉丁字母與數字，jf open 粉圓（open huninn 2.1）補中文 ——
+/// 限制字型 atlas 寬度上限為 2048。
+///
+/// epaint 預設直接拿後端的 `max_texture_side` 當 atlas 寬度（OpenGL `GL_MAX_TEXTURE_SIZE`
+/// 在桌面顯卡常見 16384），而 atlas 在 CPU 端用 RGBA `ColorImage` 保存、驅動端還有一份
+/// 系統記憶體備份：寬度 16384 時高度只要長到 256–512 就會多吃 30–60 MB 記憶體。
+/// 2048 寬的容量（最高 2048×2048）對介面字數綽綽有餘，能省下大量記憶體與上傳頻寬。
+struct FontAtlasWidthPlugin;
+
+impl egui::plugin::Plugin for FontAtlasWidthPlugin {
+    fn debug_name(&self) -> &'static str {
+        "font-atlas-width"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        const CAP: usize = 2048;
+        input.max_texture_side = Some(input.max_texture_side.unwrap_or(CAP).min(CAP));
+    }
+}
+
 /// 粉圓是圓體、只有單一字重，中文粗體沿用同一字重（拉丁與數字仍用 Lato Bold）。
 /// 兩者都編譯進執行檔，不依賴系統字型。
 fn install_fonts(ctx: &egui::Context) {

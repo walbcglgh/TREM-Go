@@ -7,7 +7,10 @@
 use crate::geo::{project, Feature, FeatureCollection, Geometry, MapView};
 use crate::theme;
 use crate::triangulate::triangulate;
-use egui::{epaint::PathShape, pos2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use egui::{
+    epaint::{PathShape, TessellationOptions, Tessellator},
+    pos2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -198,6 +201,7 @@ struct CacheKey {
     view: MapView,
     rect: Rect,
     revision: u64,
+    pixels_per_point: f32,
     hide_counties: bool,
     force_towns: bool,
 }
@@ -267,47 +271,58 @@ impl Map {
             view,
             rect,
             revision,
+            pixels_per_point: painter.ctx().pixels_per_point(),
             hide_counties: style.hide_counties,
             force_towns: style.force_towns,
         };
         if self.key != Some(key) {
-            self.shapes.clear();
-            let neighbor_colors = vec![theme::BACKGROUND_VARIANT; self.neighbors.districts.len()];
-            push_layer(
-                &self.neighbors,
-                &mut self.shapes,
-                view,
-                rect,
-                &neighbor_colors,
-                // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
-                Stroke::NONE,
-                None,
-            );
-            if !style.hide_counties {
-                push_layer(
-                    &self.counties,
-                    &mut self.shapes,
-                    view,
-                    rect,
-                    style.county_colors,
-                    Stroke::new(1.0, theme::BORDER),
-                    None,
-                );
-            }
-            if style.force_towns || view.zoom >= TOWN_ZOOM_THRESHOLD {
-                push_layer(
-                    &self.towns,
-                    &mut self.shapes,
-                    view,
-                    rect,
-                    style.town_colors,
-                    Stroke::new(1.0, theme::BORDER_TOWN),
-                    style.town_strokes,
-                );
-            }
+            self.rebuild_cache(key, style);
             self.key = Some(key);
         }
+        // 快取的 shape 全部已三角化成 `Shape::Mesh`（內部 `Arc<Mesh>`），
+        // 每幀只是複製幾個 `Arc` 指標再交給 egui 合併頂點，不再逐環三角化邊界線。
         painter.extend(self.shapes.iter().cloned());
+    }
+
+    /// 視角、著色或 DPI 改變時重建底圖網格快取（最多五個合併後的 `Arc<Mesh>`）。
+    fn rebuild_cache(&mut self, key: CacheKey, style: &MapStyle<'_>) {
+        self.shapes.clear();
+        let neighbor_colors = vec![theme::BACKGROUND_VARIANT; self.neighbors.districts.len()];
+        push_layer(
+            &self.neighbors,
+            &mut self.shapes,
+            key.view,
+            key.rect,
+            &neighbor_colors,
+            // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
+            Stroke::NONE,
+            None,
+            key.pixels_per_point,
+        );
+        if !style.hide_counties {
+            push_layer(
+                &self.counties,
+                &mut self.shapes,
+                key.view,
+                key.rect,
+                style.county_colors,
+                Stroke::new(1.0, theme::BORDER),
+                None,
+                key.pixels_per_point,
+            );
+        }
+        if style.force_towns || key.view.zoom >= TOWN_ZOOM_THRESHOLD {
+            push_layer(
+                &self.towns,
+                &mut self.shapes,
+                key.view,
+                key.rect,
+                style.town_colors,
+                Stroke::new(1.0, theme::BORDER_TOWN),
+                style.town_strokes,
+                key.pixels_per_point,
+            );
+        }
     }
 
     /// 螢幕座標 `pos` 落在哪個鄉鎮裡。
@@ -422,7 +437,11 @@ fn outline_points(ring: &[Vec2], view: MapView, rect: Rect) -> Option<Vec<Pos2>>
     Some(points)
 }
 
-/// 把一層的多邊形轉成螢幕座標的 shape。
+/// 把一層在畫面範圍內的多邊形轉成螢幕座標，並預先三角化成填色、描邊各一個 `Mesh`。
+///
+/// 這裡用 `Tessellator` 一次把邊界折線變成三角形存進快取，之後每一幀都不用再跑
+/// 折線 miter／圓角三角化，也不會有幾百個小 `Shape` 需要逐一處理。
+#[allow(clippy::too_many_arguments)]
 fn push_layer(
     layer: &Layer,
     shapes: &mut Vec<Shape>,
@@ -431,48 +450,66 @@ fn push_layer(
     colors: &[Color32],
     stroke: Stroke,
     stroke_colors: Option<&[Color32]>,
+    pixels_per_point: f32,
 ) {
+    let mut fill_mesh = Mesh::default();
+    let mut stroke_mesh = Mesh::default();
+    let mut tessellator = Tessellator::new(
+        pixels_per_point,
+        TessellationOptions::default(),
+        [1, 1],
+        Vec::new(),
+    );
+
     for (index, district) in layer.districts.iter().enumerate() {
         let color = colors.get(index).copied().unwrap_or(theme::SURFACE_VARIANT);
         // 每區不同的邊框色（EEW 時 CWA 公布的區域用白框）。
-        let stroke = match stroke_colors {
+        let district_stroke = match stroke_colors {
             Some(list) => Stroke::new(1.0, list.get(index).copied().unwrap_or(theme::BORDER_TOWN)),
             None => stroke,
         };
         for polygon in &district.polygons {
             let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
             let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
-            if !Rect::from_min_max(min, max).intersects(rect) {
+            if !Rect::from_min_max(min, max).expand(4.0).intersects(rect) {
                 continue;
             }
 
-            let mut mesh = Mesh::default();
-            mesh.vertices.reserve(polygon.vertices.len());
+            let base = fill_mesh.vertices.len() as u32;
+            fill_mesh.vertices.reserve(polygon.vertices.len());
             for vertex in &polygon.vertices {
-                mesh.colored_vertex(view.to_screen(*vertex, rect), color);
+                fill_mesh.colored_vertex(view.to_screen(*vertex, rect), color);
             }
-            mesh.indices.reserve(polygon.triangles.len() * 3);
+            fill_mesh.indices.reserve(polygon.triangles.len() * 3);
             for triangle in &polygon.triangles {
-                mesh.indices.extend_from_slice(triangle);
+                fill_mesh.indices.extend(triangle.iter().map(|&i| base + i));
             }
-            shapes.push(Shape::Mesh(Arc::new(mesh)));
 
-            if stroke.is_empty() {
+            if district_stroke.is_empty() {
                 continue;
             }
             for ring in &polygon.rings {
                 if let Some(points) = outline_points(ring, view, rect) {
-                    shapes.push(Shape::Path(PathShape::line(points, stroke)));
+                    tessellator.tessellate_shape(
+                        Shape::Path(PathShape::line(points, district_stroke)),
+                        &mut stroke_mesh,
+                    );
                 }
             }
         }
+    }
+
+    if !fill_mesh.is_empty() {
+        shapes.push(Shape::Mesh(Arc::new(fill_mesh)));
+    }
+    if !stroke_mesh.is_empty() {
+        shapes.push(Shape::Mesh(Arc::new(stroke_mesh)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::epaint::{TessellationOptions, Tessellator};
 
     /// 環的面積（shoelace）。
     ///
@@ -802,5 +839,50 @@ mod tests {
             }
         }
         assert!(checked > 400, "應該檢查到四百多個環");
+    }
+
+    #[test]
+    fn cached_base_map_is_pretessellated_meshes() {
+        let mut map = Map::load().expect("底圖載入");
+        let view = MapView::taiwan();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let key = CacheKey {
+            view,
+            rect,
+            revision: 0,
+            pixels_per_point: 1.0,
+            hide_counties: false,
+            force_towns: true,
+        };
+        let county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
+        let town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
+        let style = MapStyle {
+            county_colors: &county_colors,
+            town_colors: &town_colors,
+            town_strokes: None,
+            hide_counties: false,
+            force_towns: true,
+        };
+        map.rebuild_cache(key, &style);
+
+        // 只剩少數合併好的網格，且全部是可直接畫的三角形 Mesh（無每幀重算的 Path）。
+        assert!(
+            map.shapes.len() <= 5,
+            "預期最多五個網格，實際 {}",
+            map.shapes.len()
+        );
+        assert!(map.shapes.iter().all(|s| matches!(s, Shape::Mesh(_))));
+        for shape in &map.shapes {
+            if let Shape::Mesh(mesh) = shape {
+                assert!(mesh.is_valid());
+            }
+        }
+        // 確保描邊也有真的被三角化成線條三角形（不只填色網格）。
+        assert!(
+            map.shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Mesh(m) if m.vertices.len() > 20_000)),
+            "描邊應該已經三角化成大量頂點"
+        );
     }
 }
