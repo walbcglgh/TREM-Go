@@ -218,16 +218,18 @@ fn install_fonts(ctx: &egui::Context) {
     let cjk_regular = load_system_cjk(false);
     let cjk_bold = load_system_cjk(true).or_else(|| cjk_regular.clone());
 
-    if let Some((blob, index)) = &cjk_regular {
+    if let Some((mmap, index)) = &cjk_regular {
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = mmap.clone();
         fonts.font_data.insert(
             theme::FONT_SYSTEM_CJK.to_string(),
-            Arc::new(FontData::from_blob(Arc::clone(blob), *index)),
+            Arc::new(FontData::from_blob(blob, *index)),
         );
     }
-    if let Some((blob, index)) = &cjk_bold {
+    if let Some((mmap, index)) = &cjk_bold {
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = mmap.clone();
         fonts.font_data.insert(
             theme::FONT_SYSTEM_CJK_BOLD.to_string(),
-            Arc::new(FontData::from_blob(Arc::clone(blob), *index)),
+            Arc::new(FontData::from_blob(blob, *index)),
         );
     }
 
@@ -807,12 +809,12 @@ mod tests {
         push_u16(&mut sub, 2);
         // endCode: A..C、地、0xFFFF 哨兵
         push_u16(&mut sub, 0x0043);
-        push_u16(&mut sub, u16::from('地'));
+        push_u16(&mut sub, '地' as u16);
         push_u16(&mut sub, 0xFFFF);
         push_u16(&mut sub, 0);
         // startCode
         push_u16(&mut sub, 0x0041);
-        push_u16(&mut sub, u16::from('地'));
+        push_u16(&mut sub, '地' as u16);
         push_u16(&mut sub, 0xFFFF);
         // idDelta: 'A' -> glyph 10；'地' -> glyph 5 + 100 = 105；哨兵回繞成 0
         push_u16(&mut sub, 10u16.wrapping_sub(0x0041));
