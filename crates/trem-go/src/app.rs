@@ -1979,9 +1979,11 @@ impl TremGo {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(SIDE_WIDTH - 32.0);
-                        let content_height = (observed.len() as f32 * 28.0 - 4.0).max(0.0);
-                        let budget = ui.available_height() - after_eew_reserve - 66.0;
-                        let max_height = budget.clamp(0.0, 168.0).min(content_height);
+                        let max_height = observed_scroll_height(
+                            ui.available_height(),
+                            after_eew_reserve,
+                            observed.len(),
+                        );
                         egui::ScrollArea::vertical()
                             .id_salt("observed-intensity")
                             .max_height(max_height)
@@ -2031,27 +2033,39 @@ impl TremGo {
                 );
                 col.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
 
-                // 1) 上方事件卡群放在固定高度的槽位裡：「最大觀測震度」依槽位剩餘
-                //    空間縮放（見 `observed_section`），絕不往下推擠報告區與測站島。
+                // 1) 上方事件卡群：給高度上限 `top_max_h`（供「最大觀測震度」內部捲動區算預算），
+                //    但配置時只取實際用到的內容高度，不預先吃掉剩餘空間造成大段空白。
                 let expanded = self.reports_expanded;
-                let min_body_h = if expanded { 120.0 } else { 152.0 };
-                let top_h =
-                    (col.available_height() - 36.0 - STATION_CARD_H - min_body_h - 24.0).max(80.0);
-                let (top_rect, _) =
-                    col.allocate_exact_size(Vec2::new(col_w, top_h), Sense::hover());
-                {
-                    let mut top_ui = col.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(top_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    top_ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
-                    self.right_event_cards(&mut top_ui);
-                }
+                let top_max_h =
+                    right_column_slots(rect.min.y, rect.bottom(), STATION_CARD_H, expanded, 0.0).0;
+                let top_clip = Rect::from_min_max(
+                    rect.min,
+                    pos2(rect.max.x, (rect.min.y + top_max_h).min(rect.max.y)),
+                );
+                let top_resp = col.allocate_ui_with_layout(
+                    Vec2::new(col_w, top_max_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_clip_rect(top_clip);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        self.right_event_cards(ui);
+                    },
+                );
+                let top_used = top_resp.response.rect.height();
+
+                // 用明確坐標計算標題列、報告內容與測站島的範圍，彼此永遠不重疊。
+                let (_, bar_top, station_top, body_top, body_bottom) = right_column_slots(
+                    rect.min.y,
+                    rect.bottom(),
+                    STATION_CARD_H,
+                    expanded,
+                    top_used,
+                );
+                let bar =
+                    Rect::from_min_max(pos2(col_left, bar_top), pos2(col_right, bar_top + 36.0));
 
                 // 2) 地震報告標題列：永遠顯示標題與右側角括號箭頭（<／>），不顯示筆數。
-                let (bar, bar_resp) =
-                    col.allocate_exact_size(Vec2::new(col_w, 36.0), Sense::click());
+                let bar_resp = col.allocate_rect(bar, Sense::click());
                 let bar_bg = if bar_resp.hovered() {
                     Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 245)
                 } else {
@@ -2091,11 +2105,7 @@ impl TremGo {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(chev_tip);
 
-                // 3) 下方報告內容槽位與即時地動資料槽位用絕對範圍切分：
-                //    測站島固定在右欄底部，報告內容只用中間的槽位，永不重疊或被推出視窗。
-                let station_top = (rect.bottom() - STATION_CARD_H).max(bar.max.y + 8.0);
-                let body_top = bar.max.y + 8.0;
-                let body_bottom = (station_top - 8.0).max(body_top);
+                // 3) 報告內容拿滿標題列到測站島之間的所有空間；測站島永遠釘在右欄底部。
                 let body_rect =
                     Rect::from_min_max(pos2(col_left, body_top), pos2(col_right, body_bottom));
                 let station_rect = Rect::from_min_max(
@@ -2147,8 +2157,8 @@ impl TremGo {
                         style.bar_width = 6.0;
                         style.floating_width = 4.0;
                         style.floating_allocated_width = 0.0;
-                        style.dormant_handle_opacity = 0.0;
-                        style.active_handle_opacity = 0.5;
+                        style.dormant_handle_opacity = 0.25;
+                        style.active_handle_opacity = 0.65;
                         style.interact_handle_opacity = 0.9;
                         body_ui.spacing_mut().scroll = style;
                         ScrollArea::vertical()
@@ -2191,7 +2201,8 @@ impl TremGo {
                             } else {
                                 used_h + 8.0 + card_h
                             };
-                            if index > 0 && next_h > body_rect.height() + 0.5 {
+                            if next_h > body_rect.height() + 0.5 {
+                                // 只畫完整放得下的卡片，絕不在測站島上方留半張被切掉的卡。
                                 break;
                             }
                             used_h = next_h;
@@ -5627,9 +5638,114 @@ fn report_drawer_item(
     action
 }
 
+/// 右欄垂直槽位切分（純幾何函式，供 `right_islands` 與單元測試共用）。
+///
+/// 回傳 `(top_max_h, bar_top, station_top, body_top, body_bottom)`：
+/// - `top_max_h` 是上方事件卡群的高度**上限**（給 `allocate_ui_with_layout` 當預算天花板），
+///   上方實際高度 `top_used` 會被夾在 `[0, top_max_h]` 內，不會無限往下長。
+/// - `bar_top` 緊接上方事件卡實際下緣（空餘時不留大段空白），且保證不壓到測站島。
+/// - 「即時地動資料」固定在 `station_top`（貼齊右欄底部），永遠不被上方卡片推動。
+/// - 報告內容區 `[body_top, body_bottom]` 介於標題列與測站島之間。
+fn right_column_slots(
+    rect_top: f32,
+    rect_bottom: f32,
+    station_h: f32,
+    expanded: bool,
+    top_used: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let station_top = (rect_bottom - station_h).max(rect_top);
+    // 保給報告區的最低高度（展開至少約 2–3 張、收合至少 1 大 1 小兩張完整卡）與固定間距：
+    // 標題列 36、標題列與上方事件卡的間距 8、報告區上下間距各 8（共 24）。
+    let min_body_h = if expanded { 200.0 } else { 166.0 };
+    let top_max_h = (station_top - rect_top - 36.0 - 24.0 - min_body_h).max(0.0);
+    let top_slot_h = top_used.clamp(0.0, top_max_h);
+    let max_bar_top = (station_top - 8.0 - 36.0).max(rect_top);
+    let bar_top = (rect_top + top_slot_h + 8.0).clamp(rect_top, max_bar_top);
+    let body_top = (bar_top + 36.0 + 8.0).min(station_top);
+    let body_bottom = (station_top - 8.0).max(body_top);
+    (top_max_h, bar_top, station_top, body_top, body_bottom)
+}
+
+/// 「最大觀測震度」捲動區高度：最多 5 整列（每列 24px + 間距 4px = 28px 步距），
+/// 且依剩餘預算整列向下取整，絕不露出半列，也絕不超過預算去推擠後面的卡片。
+fn observed_scroll_height(available_h: f32, after_eew_reserve: f32, count: usize) -> f32 {
+    const ROW_STRIDE: f32 = 28.0;
+    let budget = (available_h - after_eew_reserve - 24.0).max(0.0);
+    let fit_rows = ((budget + 4.0) / ROW_STRIDE).floor().max(0.0);
+    let rows = fit_rows.min(count.min(5) as f32);
+    (rows * ROW_STRIDE - 4.0).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_column_slots_never_overlap_and_pin_station() {
+        for col_h in [240.0_f32, 400.0, 600.0, 720.0, 967.0, 1200.0, 1600.0] {
+            for expanded in [false, true] {
+                for top_used in [-10.0_f32, 0.0, 34.0, 200.0, 500.0, 2000.0] {
+                    let top = 14.0;
+                    let bottom = top + col_h;
+                    let station_h = 114.0;
+                    let (top_max_h, bar_top, station_top, body_top, body_bottom) =
+                        right_column_slots(top, bottom, station_h, expanded, top_used);
+                    assert!(top_max_h >= 0.0);
+                    assert!(bar_top >= top);
+                    assert!(
+                        bar_top + 36.0 <= station_top + 0.001,
+                        "bar overlaps station: col_h={col_h}"
+                    );
+                    assert!(body_top >= bar_top + 36.0);
+                    assert!(body_top <= body_bottom);
+                    assert!(body_bottom <= station_top);
+                    assert!(
+                        (station_top + station_h - bottom).abs() < 0.001,
+                        "station not pinned to bottom"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn right_column_quiet_state_is_compact_and_gives_reports_space() {
+        // 模擬使用者 1919×995 視窗：上方只有「目前無發布地震預警」（約 34px 高）。
+        let top = 14.0;
+        let bottom = 981.0;
+        let (_, bar_top_c, station_top_c, body_top_c, body_bottom_c) =
+            right_column_slots(top, bottom, 114.0, false, 34.0);
+        let (_, bar_top_e, station_top_e, body_top_e, body_bottom_e) =
+            right_column_slots(top, bottom, 114.0, true, 34.0);
+
+        // 標題列應緊接上方卡片下方（相對視窗頂約 56px），而不是掉到 600px 以下。
+        assert!((bar_top_c - (top + 34.0 + 8.0)).abs() < 0.001);
+        // 切換展開／收合時標題列與報告槽位置完全不動。
+        assert!((bar_top_c - bar_top_e).abs() < 0.001);
+        assert!((body_top_c - body_top_e).abs() < 0.001);
+        assert!((body_bottom_c - body_bottom_e).abs() < 0.001);
+        assert!((station_top_c - station_top_e).abs() < 0.001);
+        // 報告區至少有 700px 高：展開能看很多張卡，收合 3 張預覽卡（約 240px）完整放下。
+        let body_h = body_bottom_c - body_top_c;
+        assert!(body_h > 700.0, "body_h too small: {body_h}");
+        assert!(body_h < station_top_c - body_top_c + 0.001);
+    }
+
+    #[test]
+    fn observed_scroll_height_stays_within_budget_and_whole_rows() {
+        assert_eq!(observed_scroll_height(1000.0, 0.0, 20), 5.0 * 28.0 - 4.0);
+        assert_eq!(observed_scroll_height(1000.0, 0.0, 2), 2.0 * 28.0 - 4.0);
+        for avail in [0.0_f32, 30.0, 80.0, 120.0, 200.0, 500.0] {
+            for after in [0.0_f32, 80.0, 250.0] {
+                let h = observed_scroll_height(avail, after, 30);
+                assert!(h >= 0.0);
+                // 高度必須是整列高度 n*28 - 4（或 0），不會切半列。
+                let n = (h + 4.0) / 28.0;
+                assert!((n - n.round()).abs() < 0.001, "not whole rows: {h}");
+                assert!(h + after + 24.0 <= avail + 0.001 || h == 0.0);
+            }
+        }
+    }
 
     #[test]
     fn shake_level_matches_trem_lite() {
