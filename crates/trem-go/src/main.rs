@@ -515,7 +515,7 @@ fn family_rank(bytes: &[u8], index: u32, families: &[&str]) -> Option<usize> {
     let strings = name.checked_add(str_off)?;
     let records = name.checked_add(6)?;
     families.iter().position(|target| {
-        (0..count).any(|i| name_record_matches(bytes, records, strings, table_end, i, *target))
+        (0..count).any(|i| name_record_matches(bytes, records, strings, table_end, i, target))
     })
 }
 
@@ -562,10 +562,8 @@ fn name_record_matches(
     if platform != 0 && platform != 3 {
         return false;
     }
-    let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-        .collect();
+    let (pairs, _) = raw.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
     String::from_utf16(&units).is_ok_and(|s| s == target)
 }
 
@@ -767,7 +765,9 @@ mod tests {
         )
     }
 
-    fn build_ttc(faces: &[(u16, &str, &[(u32, u32)])]) -> Vec<u8> {
+    type TestFace<'a> = (u16, &'a str, &'a [(u32, u32)]);
+
+    fn build_ttc(faces: &[TestFace<'_>]) -> Vec<u8> {
         let mut base = 12 + 4 * faces.len();
         let mut offsets = Vec::new();
         let mut sfnts = Vec::new();
