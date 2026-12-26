@@ -45,6 +45,16 @@ const REPORT_DRAWER_WIDTH: f32 = SIDE_WIDTH;
 /// 報告收合時的小箭頭按鈕邊長。
 /// 「即時地動資料」島卡的高度。
 const STATION_CARD_H: f32 = 114.0;
+/// 地震報告標題列高度。
+const REPORT_BAR_H: f32 = 32.0;
+/// 右欄島卡之間的垂直間距。
+const COLUMN_GAP: f32 = 6.0;
+/// 收合預覽報告卡之間的垂直間距。
+const PREVIEW_GAP: f32 = 6.0;
+/// 報告卡主體高度（大卡／標準卡）與選取展開按鈕列高度。
+const REPORT_CARD_FEATURED_H: f32 = 88.0;
+const REPORT_CARD_STD_H: f32 = 64.0;
+const REPORT_CARD_FOOTER_H: f32 = 36.0;
 /// 報告明細記憶體快取上限（份）。
 const REPORT_DETAIL_CAP: usize = 64;
 /// 自動對焦的最大縮放（避免小震剛發生時放大過頭）。
@@ -1777,7 +1787,7 @@ impl TremGo {
     }
 
     /// EEW 資訊卡 —— 版面對齊舊版 `HomeView.vue` 的 `.home-info-box`。
-    fn eew_card(&self, ui: &mut Ui, after_eew_reserve: f32) {
+    fn eew_card(&self, ui: &mut Ui, obs_list_h: f32) {
         egui::Frame::new()
             .fill(theme::SURFACE)
             .corner_radius(theme::RADIUS_BOX)
@@ -1786,9 +1796,11 @@ impl TremGo {
                 ui.set_width(SIDE_WIDTH);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.eew_header(ui);
-                let observed = self.observed_intensity();
-                if !observed.is_empty() {
-                    self.observed_section(ui, &observed, after_eew_reserve);
+                if obs_list_h > 0.0 {
+                    let observed = self.observed_intensity();
+                    if !observed.is_empty() {
+                        self.observed_section(ui, &observed, obs_list_h);
+                    }
                 }
             });
     }
@@ -1801,11 +1813,7 @@ impl TremGo {
         let width = ui.available_width();
         let pad = 8.0;
         let title_height = 18.0;
-        let height = if current.is_some() {
-            pad + title_height + pad + EEW_BODY_HEIGHT + pad
-        } else {
-            pad + title_height + pad
-        };
+        let height = eew_header_height(current.is_some());
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
 
@@ -1958,12 +1966,15 @@ impl TremGo {
 
     /// 「最大觀測震度」區塊 —— 舊版 `.intensity`。
     ///
-    /// 清單高度依上方事件卡群（`top_ui`）剩餘空間動態計算，並扣掉後續
-    /// 「所在地預估／ML／震度速報」卡需要的 `after_eew_reserve`，上限 168px。
-    /// 這樣無論清單有幾筆鄉鎮都不會把下面的地震報告與即時地動資料擠出視窗。
-    fn observed_section(&self, ui: &mut Ui, observed: &[Observed], after_eew_reserve: f32) {
+    /// `list_h` 是由上方事件卡總預算扣除前後卡片後算出的精確列表高度上限（最多 5 整列），
+    /// 列表本身在內部捲動，超出的鄉鎮往下翻，不會把報告區往下推。
+    fn observed_section(&self, ui: &mut Ui, observed: &[Observed], list_h: f32) {
+        let max_height = list_h.min(observed_list_height_cap(observed.len()));
+        if max_height < 24.0 {
+            return;
+        }
         egui::Frame::new()
-            .inner_margin(egui::Margin::same(8))
+            .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.set_width(SIDE_WIDTH - 16.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1972,18 +1983,13 @@ impl TremGo {
                         .font(theme::bold(14.0))
                         .color(theme::TEXT),
                 );
-                ui.add_space(8.0);
+                ui.add_space(5.0);
                 egui::Frame::new()
                     .fill(theme::SURFACE_VARIANT)
                     .corner_radius(theme::RADIUS_INNER)
-                    .inner_margin(egui::Margin::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(SIDE_WIDTH - 32.0);
-                        let max_height = observed_scroll_height(
-                            ui.available_height(),
-                            after_eew_reserve,
-                            observed.len(),
-                        );
                         egui::ScrollArea::vertical()
                             .id_salt("observed-intensity")
                             .max_height(max_height)
@@ -2031,13 +2037,43 @@ impl TremGo {
                         .max_rect(rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                col.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                col.spacing_mut().item_spacing = Vec2::new(0.0, COLUMN_GAP);
 
-                // 1) 上方事件卡群：給高度上限 `top_max_h`（供「最大觀測震度」內部捲動區算預算），
-                //    但配置時只取實際用到的內容高度，不預先吃掉剩餘空間造成大段空白。
+                // 依前 3 張預覽卡的實際高度（含選取 footer）預留報告區最低高度：
+                // 讓「最大觀測震度」在需要時縮自己的捲動列表，而不是把第 3 張報告卡擠掉。
+                // 此處只算出純數值（不持有 `self.reports` 借用），下方才能以 `&mut self` 畫事件卡。
                 let expanded = self.reports_expanded;
+                let mut preview_sum = 0.0f32;
+                let mut preview_n = 0usize;
+                if !expanded {
+                    for (index, item) in self
+                        .reports
+                        .iter()
+                        .filter(|item| match replay_start {
+                            Some(start) => {
+                                item.time < start || replay_id.as_deref() == Some(item.id.as_str())
+                            }
+                            None => true,
+                        })
+                        .take(3)
+                        .enumerate()
+                    {
+                        let selected = self.selected_report.as_deref() == Some(item.id.as_str());
+                        preview_sum +=
+                            report_card_height(index == 0 && self.shake.is_none(), selected);
+                        preview_n += 1;
+                    }
+                }
+                let min_body_h = if expanded {
+                    176.0
+                } else if preview_n == 0 {
+                    56.0
+                } else {
+                    (preview_sum + (preview_n - 1) as f32 * PREVIEW_GAP).min(320.0)
+                };
                 let top_max_h =
-                    right_column_slots(rect.min.y, rect.bottom(), STATION_CARD_H, expanded, 0.0).0;
+                    right_column_slots(rect.min.y, rect.bottom(), STATION_CARD_H, 0.0, min_body_h)
+                        .0;
                 let top_clip = Rect::from_min_max(
                     rect.min,
                     pos2(rect.max.x, (rect.min.y + top_max_h).min(rect.max.y)),
@@ -2047,7 +2083,7 @@ impl TremGo {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_clip_rect(top_clip);
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, COLUMN_GAP);
                         self.right_event_cards(ui);
                     },
                 );
@@ -2058,11 +2094,13 @@ impl TremGo {
                     rect.min.y,
                     rect.bottom(),
                     STATION_CARD_H,
-                    expanded,
                     top_used,
+                    min_body_h,
                 );
-                let bar =
-                    Rect::from_min_max(pos2(col_left, bar_top), pos2(col_right, bar_top + 36.0));
+                let bar = Rect::from_min_max(
+                    pos2(col_left, bar_top),
+                    pos2(col_right, bar_top + REPORT_BAR_H),
+                );
 
                 // 2) 地震報告標題列：永遠顯示標題與右側角括號箭頭（<／>），不顯示筆數。
                 let bar_resp = col.allocate_rect(bar, Sense::click());
@@ -2133,7 +2171,7 @@ impl TremGo {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     body_ui.set_clip_rect(body_rect);
-                    body_ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+                    body_ui.spacing_mut().item_spacing = Vec2::new(0.0, PREVIEW_GAP);
 
                     if items.is_empty() {
                         let empty_h = 52.0f32.min(body_rect.height());
@@ -2186,23 +2224,21 @@ impl TremGo {
                                 }
                             });
                     } else {
-                        // 預覽：只畫在槽位裡放得下的卡片（最多 3 筆，第一筆稍大），間距 8px。
-                        body_ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        // 預覽：只畫在槽位裡放得下的卡片（最多 3 筆，第一筆稍大），絕不畫半張卡。
+                        body_ui.spacing_mut().item_spacing = Vec2::new(0.0, PREVIEW_GAP);
                         let mut used_h = 0.0f32;
                         for (index, &item) in items.iter().take(3).enumerate() {
                             let replaying = replay_id.as_deref() == Some(item.id.as_str());
                             let selected =
                                 self.selected_report.as_deref() == Some(item.id.as_str());
                             let featured = index == 0 && self.shake.is_none();
-                            let card_h = if featured { 88.0 } else { 68.0 }
-                                + if selected { 38.0 } else { 0.0 };
+                            let card_h = report_card_height(featured, selected);
                             let next_h = if index == 0 {
                                 card_h
                             } else {
-                                used_h + 8.0 + card_h
+                                used_h + PREVIEW_GAP + card_h
                             };
                             if next_h > body_rect.height() + 0.5 {
-                                // 只畫完整放得下的卡片，絕不在測站島上方留半張被切掉的卡。
                                 break;
                             }
                             used_h = next_h;
@@ -2256,16 +2292,24 @@ impl TremGo {
 
     /// 右欄上方的狀態條與地震事件卡（預警、所在地預估、ML 機率、震度速報）。
     fn right_event_cards(&mut self, ui: &mut Ui) {
+        // 一開始的 `available_height()` 就是上方事件卡群的高度上限 `top_max_h`。
+        let top_budget = ui.available_height();
+        let spacing = ui.spacing().item_spacing.y;
         let now = self.now_ms();
+        let mut pre_h = 0.0f32;
         let mut stop_replay = false;
-        if self.replay.is_some() && replay_pill(ui) {
-            stop_replay = true;
+        if self.replay.is_some() {
+            pre_h += 40.0 + spacing;
+            if replay_pill(ui) {
+                stop_replay = true;
+            }
         }
         if stop_replay {
             self.stop_replay();
         }
         let mut restart = false;
         if let Some(version) = self.update_state.staged() {
+            pre_h += 32.0 + spacing;
             if update_pill(ui, version).clicked() {
                 restart = true;
             }
@@ -2274,10 +2318,10 @@ impl TremGo {
             update::restart();
         }
 
-        // 計算排在 `eew_card` 之後的卡片總高度（含間距），讓「最大觀測震度」清單
-        // 只用它們剩下的空間，不會長到把後面卡片推出事件卡區域。
-        let spacing = ui.spacing().item_spacing.y;
-        let mut after_h = 0.0f32;
+        // 明確計算 `eew_card` 之前與之後各卡實際高度，給「最大觀測震度」列表精確預算；
+        // 剩餘空間由報告區吃下，不再靠巢狀 `available_height()` 估算（避免高估或擠掉報告）。
+        let before_h = pre_h + eew_header_height(self.board.current(now).is_some());
+        let mut after_cards_h = 0.0f32;
         let mut after_count = 0.0f32;
         let mut estimates = 0usize;
         for eew in self.board.active().iter() {
@@ -2285,22 +2329,29 @@ impl TremGo {
                 break;
             }
             if self.local_estimate(eew, now).is_some() {
-                after_h += 80.0; // wave_timer_card 固定高度 80
+                after_cards_h += 80.0; // wave_timer_card 固定高度 80
                 after_count += 1.0;
                 estimates += 1;
             }
         }
         if !self.board.active().is_empty() && self.clf_probs.is_some() {
-            after_h += 120.0; // clf_card 實際約 110
+            after_cards_h += 107.0; // clf_card 實際約 105
             after_count += 1.0;
         }
         if self.board.active().is_empty() && self.shake.is_some() {
-            after_h += 130.0; // shake_card 實際約 115
+            after_cards_h += 120.0; // shake_card 實際約 115
             after_count += 1.0;
         }
-        after_h += after_count * spacing;
+        // eew_card 到第一張後續卡、以及後續卡彼此之間共有 `after_count` 個間距。
+        let after_h = if after_count > 0.0 {
+            after_cards_h + after_count * spacing
+        } else {
+            0.0
+        };
+        let obs_count = self.observed_intensity().len();
+        let obs_list_h = observed_list_budget(top_budget, before_h, after_h, obs_count);
 
-        self.eew_card(ui, after_h);
+        self.eew_card(ui, obs_list_h);
         // 所在地預估卡：一場預警一張（最多兩張，避免溢出畫面）。
         let multiple = self.board.active().len() > 1;
         let mut shown = 0;
@@ -2339,15 +2390,30 @@ impl TremGo {
                         .font(theme::bold(15.0))
                         .color(theme::TEXT),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(place.as_str())
-                            .font(theme::body(12.0))
-                            .color(theme::MUTED),
-                    );
-                });
+                if !place.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 地區名稱做成小標籤膠囊，比單純灰字更醒目、好辨識是所在地區。
+                        let galley = ui.painter().layout_no_wrap(
+                            place.as_str().to_string(),
+                            theme::bold(12.0),
+                            theme::TEXT,
+                        );
+                        let size = galley.size() + Vec2::new(14.0, 4.0);
+                        let (tag, _) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter()
+                            .rect_filled(tag, CornerRadius::same(6), theme::SURFACE);
+                        ui.painter().galley(
+                            pos2(
+                                tag.center().x - galley.size().x * 0.5,
+                                tag.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            theme::TEXT,
+                        );
+                    });
+                }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             // 10 級機率堆疊條。
             let width = ui.available_width();
@@ -2365,7 +2431,7 @@ impl TremGo {
                 x += segment;
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             let mut ranked: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             ui.horizontal(|ui| {
@@ -3790,31 +3856,32 @@ impl TremGo {
 
     /// 首頁／設定按鈕右邊的 RTS 摘要卡（`level` 整體搖晃程度、`trigger` 觸發測站數）。
     ///
-    /// 高度與左邊兩顆圓鈕（40 + 10 + 40 = 90）一致、底色相同，上下緣對齊；
-    /// 兩欄各自置中對齊、中間細線分隔，不再靠左標籤＋靠右數字的不對稱排列。
+    /// 100×80 緊湊尺寸（`ui.horizontal` 預設垂直置中對齊左側 90px 高的雙圓鈕），底色與圓鈕一致。
+    /// level 高震度用明亮的珊瑚紅 `#FF6B6B` 取代純紅 `#FF0000` —— 純紅亮度低，在灰底上對比太暗。
     fn paint_rts_hud(&self, ui: &mut Ui) {
-        const CARD_W: f32 = 120.0;
-        const CARD_H: f32 = 90.0;
+        const CARD_W: f32 = 100.0;
+        const CARD_H: f32 = 80.0;
+        const LEVEL_RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
         let (rect, response) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(22), theme::SURFACE);
+        painter.rect_filled(rect, CornerRadius::same(18), theme::SURFACE);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(22),
+            CornerRadius::same(18),
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
             egui::StrokeKind::Inside,
         );
 
         painter.vline(
             rect.center().x,
-            (rect.min.y + 22.0)..=(rect.max.y - 22.0),
+            (rect.min.y + 17.0)..=(rect.max.y - 17.0),
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
         );
 
         let level_color = match self.rts_info.level {
             0..=2 => theme::TEXT,
             3..=4 => theme::EEW_WARN,
-            _ => theme::ALERT,
+            _ => LEVEL_RED,
         };
         let trigger_color = if self.rts_info.trigger > 0 {
             theme::EEW_WARN
@@ -3826,18 +3893,17 @@ impl TremGo {
             ("trigger", self.rts_info.trigger.to_string(), trigger_color),
         ];
         for (index, (label, value, color)) in columns.iter().enumerate() {
-            let cx = rect.min.x + 30.0 + index as f32 * 60.0;
+            let cx = rect.min.x + 25.0 + index as f32 * 50.0;
             painter.text(
-                pos2(cx, rect.min.y + 26.0),
+                pos2(cx, rect.min.y + 22.0),
                 Align2::CENTER_CENTER,
                 *label,
-                theme::body(11.5),
-                theme::fade(theme::TEXT, 0.78),
+                theme::body(11.0),
+                theme::fade(theme::TEXT, 0.88),
             );
-            let (text, font) =
-                fit_text(painter, value, theme::bold, &[24.0, 22.0, 20.0, 18.0], 50.0);
+            let (text, font) = fit_text(painter, value, theme::bold, &[21.0, 19.0, 17.0], 42.0);
             painter.text(
-                pos2(cx, rect.min.y + 59.0),
+                pos2(cx, rect.min.y + 52.0),
                 Align2::CENTER_CENTER,
                 text,
                 font,
@@ -5439,8 +5505,12 @@ fn report_drawer_item(
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
-    let body_h = if featured { 88.0 } else { 68.0 };
-    let footer_h = if selected { 38.0 } else { 0.0 };
+    let body_h = if featured {
+        REPORT_CARD_FEATURED_H
+    } else {
+        REPORT_CARD_STD_H
+    };
+    let footer_h = if selected { REPORT_CARD_FOOTER_H } else { 0.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::click());
     let response = response.on_hover_text(item.loc.as_str());
@@ -5638,113 +5708,222 @@ fn report_drawer_item(
     action
 }
 
+/// 資訊卡標題（`eew_header`）高度：有預警時 `pad*3 + 標題 18 + EEW_BODY_HEIGHT`，無預警時只留標題列。
+fn eew_header_height(has_current: bool) -> f32 {
+    if has_current {
+        EEW_BODY_HEIGHT + 42.0
+    } else {
+        34.0
+    }
+}
+
+/// 報告卡總高度（含選取時展開的按鈕列）。
+fn report_card_height(featured: bool, selected: bool) -> f32 {
+    let body_h = if featured {
+        REPORT_CARD_FEATURED_H
+    } else {
+        REPORT_CARD_STD_H
+    };
+    body_h + if selected { REPORT_CARD_FOOTER_H } else { 0.0 }
+}
+
+const OBS_ROW_H: f32 = 24.0;
+const OBS_ROW_GAP: f32 = 4.0;
+const OBS_ROW_STRIDE: f32 = OBS_ROW_H + OBS_ROW_GAP;
+const OBS_MAX_ROWS: usize = 5;
+/// 「最大觀測震度」區段非列表部分高度上限：外層上下 margin 各 4（8）＋ 標題約 18 ＋ 間距 5 ＋
+/// 內框上下 margin 各 6（12）＝ 43px，另加 2px 字體度量安全餘量。
+const OBS_SECTION_CHROME_H: f32 = 45.0;
+
+/// 指定筆數下、最多 5 整列的列表高度上限。
+fn observed_list_height_cap(count: usize) -> f32 {
+    let rows = count.min(OBS_MAX_ROWS) as f32;
+    (rows * OBS_ROW_STRIDE - OBS_ROW_GAP).max(0.0)
+}
+
+/// 依上方事件卡總預算計算「最大觀測震度」捲動列表高度（最多 5 整列、整列向下取整）。
+///
+/// `before_h` 是列表之前所有固定卡片與 `eew_header` 的高度，`after_h` 是從 `eew_card`
+/// 底部到最後一張後續事件卡底部的高度（含彼此間距）。若連區段標題與 1 整列都放不下，
+/// 回傳 `0.0`（不畫此區段），把空間留給地震報告卡。
+fn observed_list_budget(top_budget: f32, before_h: f32, after_h: f32, count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let avail = top_budget - before_h - after_h - OBS_SECTION_CHROME_H;
+    if avail < OBS_ROW_H {
+        return 0.0;
+    }
+    let fit_rows = ((avail + OBS_ROW_GAP) / OBS_ROW_STRIDE).floor().max(0.0) as usize;
+    let rows = fit_rows.min(count.min(OBS_MAX_ROWS));
+    (rows as f32 * OBS_ROW_STRIDE - OBS_ROW_GAP).max(0.0)
+}
+
 /// 右欄垂直槽位切分（純幾何函式，供 `right_islands` 與單元測試共用）。
 ///
 /// 回傳 `(top_max_h, bar_top, station_top, body_top, body_bottom)`：
-/// - `top_max_h` 是上方事件卡群的高度**上限**（給 `allocate_ui_with_layout` 當預算天花板），
-///   上方實際高度 `top_used` 會被夾在 `[0, top_max_h]` 內，不會無限往下長。
-/// - `bar_top` 緊接上方事件卡實際下緣（空餘時不留大段空白），且保證不壓到測站島。
-/// - 「即時地動資料」固定在 `station_top`（貼齊右欄底部），永遠不被上方卡片推動。
-/// - 報告內容區 `[body_top, body_bottom]` 介於標題列與測站島之間。
+/// - `top_max_h` 是上方事件卡群的高度上限，已先扣掉 `min_body_h`（前 3 張報告卡所需高度），
+///   讓「最大觀測震度」在空間不夠時縮自己的捲動列表，不擠壓報告卡。
+/// - `bar_top` 緊接上方事件卡實際下緣，`station_top` 永遠貼齊右欄底部。
 fn right_column_slots(
     rect_top: f32,
     rect_bottom: f32,
     station_h: f32,
-    expanded: bool,
     top_used: f32,
+    min_body_h: f32,
 ) -> (f32, f32, f32, f32, f32) {
     let station_top = (rect_bottom - station_h).max(rect_top);
-    // 保給報告區的最低高度（展開至少約 2–3 張、收合至少 1 大 1 小兩張完整卡）與固定間距：
-    // 標題列 36、標題列與上方事件卡的間距 8、報告區上下間距各 8（共 24）。
-    let min_body_h = if expanded { 200.0 } else { 166.0 };
-    let top_max_h = (station_top - rect_top - 36.0 - 24.0 - min_body_h).max(0.0);
+    let top_max_h =
+        (station_top - rect_top - REPORT_BAR_H - 3.0 * COLUMN_GAP - min_body_h).max(0.0);
     let top_slot_h = top_used.clamp(0.0, top_max_h);
-    let max_bar_top = (station_top - 8.0 - 36.0).max(rect_top);
-    let bar_top = (rect_top + top_slot_h + 8.0).clamp(rect_top, max_bar_top);
-    let body_top = (bar_top + 36.0 + 8.0).min(station_top);
-    let body_bottom = (station_top - 8.0).max(body_top);
+    let max_bar_top = (station_top - COLUMN_GAP - REPORT_BAR_H).max(rect_top);
+    let bar_top = (rect_top + top_slot_h + COLUMN_GAP).clamp(rect_top, max_bar_top);
+    let body_top = (bar_top + REPORT_BAR_H + COLUMN_GAP).min(station_top);
+    let body_bottom = (station_top - COLUMN_GAP).max(body_top);
     (top_max_h, bar_top, station_top, body_top, body_bottom)
-}
-
-/// 「最大觀測震度」捲動區高度：最多 5 整列（每列 24px + 間距 4px = 28px 步距），
-/// 且依剩餘預算整列向下取整，絕不露出半列，也絕不超過預算去推擠後面的卡片。
-fn observed_scroll_height(available_h: f32, after_eew_reserve: f32, count: usize) -> f32 {
-    const ROW_STRIDE: f32 = 28.0;
-    let budget = (available_h - after_eew_reserve - 24.0).max(0.0);
-    let fit_rows = ((budget + 4.0) / ROW_STRIDE).floor().max(0.0);
-    let rows = fit_rows.min(count.min(5) as f32);
-    (rows * ROW_STRIDE - 4.0).max(0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 模擬 `right_islands` + `right_event_cards` 的純高度計算，回傳（觀測震度列數, 報告區高度）。
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_right_column(
+        col_h: f32,
+        replay_pill: bool,
+        has_eew: bool,
+        obs_count: usize,
+        wave_count: usize,
+        has_clf: bool,
+        has_shake: bool,
+        preview_cards: &[f32],
+    ) -> (usize, f32) {
+        let min_body_h = if preview_cards.is_empty() {
+            56.0
+        } else {
+            let n = preview_cards.len().min(3);
+            preview_cards.iter().take(3).sum::<f32>() + (n.saturating_sub(1)) as f32 * PREVIEW_GAP
+        }
+        .min(320.0);
+        let station_top_local = col_h - STATION_CARD_H;
+        let top_max_h = (station_top_local - REPORT_BAR_H - 3.0 * COLUMN_GAP - min_body_h).max(0.0);
+        let pre_h = if replay_pill { 40.0 + COLUMN_GAP } else { 0.0 };
+        let before_h = pre_h + eew_header_height(has_eew);
+        let mut after_cards_h = wave_count.min(2) as f32 * 80.0;
+        let mut after_count = wave_count.min(2) as f32;
+        if has_clf {
+            after_cards_h += 107.0;
+            after_count += 1.0;
+        }
+        if has_shake {
+            after_cards_h += 120.0;
+            after_count += 1.0;
+        }
+        let after_h = if after_count > 0.0 {
+            after_cards_h + after_count * COLUMN_GAP
+        } else {
+            0.0
+        };
+        let list_h = observed_list_budget(top_max_h, before_h, after_h, obs_count);
+        // 實際渲染高度只會比預算再小一點（clf 實際約 105、區段外框約 43、無列表時外框為 0）。
+        let actual_after_h = if after_count > 0.0 {
+            (after_cards_h - if has_clf { 2.0 } else { 0.0 }) + after_count * COLUMN_GAP
+        } else {
+            0.0
+        };
+        let obs_section_h = if list_h > 0.0 { 43.0 + list_h } else { 0.0 };
+        let top_used = before_h + obs_section_h + actual_after_h;
+
+        let (_, bar_top, station_top, body_top, body_bottom) =
+            right_column_slots(0.0, col_h, STATION_CARD_H, top_used, min_body_h);
+        assert!(bar_top >= 0.0);
+        assert!(
+            bar_top + REPORT_BAR_H <= station_top + 0.001,
+            "bar overlaps station"
+        );
+        assert!(body_top >= bar_top + REPORT_BAR_H);
+        assert!(body_top <= body_bottom + 0.001);
+        assert!(body_bottom <= station_top + 0.001);
+        assert!((station_top + STATION_CARD_H - col_h).abs() < 0.001);
+        let rows = if list_h > 0.0 {
+            ((list_h + OBS_ROW_GAP) / OBS_ROW_STRIDE).round() as usize
+        } else {
+            0
+        };
+        (rows, body_bottom - body_top)
+    }
+
     #[test]
     fn right_column_slots_never_overlap_and_pin_station() {
         for col_h in [240.0_f32, 400.0, 600.0, 720.0, 967.0, 1200.0, 1600.0] {
-            for expanded in [false, true] {
-                for top_used in [-10.0_f32, 0.0, 34.0, 200.0, 500.0, 2000.0] {
-                    let top = 14.0;
-                    let bottom = top + col_h;
-                    let station_h = 114.0;
-                    let (top_max_h, bar_top, station_top, body_top, body_bottom) =
-                        right_column_slots(top, bottom, station_h, expanded, top_used);
-                    assert!(top_max_h >= 0.0);
-                    assert!(bar_top >= top);
-                    assert!(
-                        bar_top + 36.0 <= station_top + 0.001,
-                        "bar overlaps station: col_h={col_h}"
-                    );
-                    assert!(body_top >= bar_top + 36.0);
-                    assert!(body_top <= body_bottom);
-                    assert!(body_bottom <= station_top);
-                    assert!(
-                        (station_top + station_h - bottom).abs() < 0.001,
-                        "station not pinned to bottom"
-                    );
-                }
+            for top_used in [-10.0_f32, 0.0, 34.0, 200.0, 500.0, 2000.0] {
+                let min_body_h = if top_used < 0.0 { 204.0 } else { 166.0 };
+                let (top_max_h, bar_top, station_top, body_top, body_bottom) =
+                    right_column_slots(14.0, 14.0 + col_h, STATION_CARD_H, top_used, min_body_h);
+                assert!(top_max_h >= 0.0);
+                assert!(bar_top >= 14.0);
+                assert!(bar_top + REPORT_BAR_H <= station_top + 0.001);
+                assert!(body_top >= bar_top + REPORT_BAR_H - 0.001);
+                assert!(body_top <= body_bottom);
+                assert!(body_bottom <= station_top);
+                assert!((station_top + STATION_CARD_H - (14.0 + col_h)).abs() < 0.001);
             }
         }
     }
 
     #[test]
-    fn right_column_quiet_state_is_compact_and_gives_reports_space() {
-        // 模擬使用者 1919×995 視窗：上方只有「目前無發布地震預警」（約 34px 高）。
-        let top = 14.0;
-        let bottom = 981.0;
-        let (_, bar_top_c, station_top_c, body_top_c, body_bottom_c) =
-            right_column_slots(top, bottom, 114.0, false, 34.0);
-        let (_, bar_top_e, station_top_e, body_top_e, body_bottom_e) =
-            right_column_slots(top, bottom, 114.0, true, 34.0);
-
-        // 標題列應緊接上方卡片下方（相對視窗頂約 56px），而不是掉到 600px 以下。
-        assert!((bar_top_c - (top + 34.0 + 8.0)).abs() < 0.001);
-        // 切換展開／收合時標題列與報告槽位置完全不動。
-        assert!((bar_top_c - bar_top_e).abs() < 0.001);
-        assert!((body_top_c - body_top_e).abs() < 0.001);
-        assert!((body_bottom_c - body_bottom_e).abs() < 0.001);
-        assert!((station_top_c - station_top_e).abs() < 0.001);
-        // 報告區至少有 700px 高：展開能看很多張卡，收合 3 張預覽卡（約 240px）完整放下。
-        let body_h = body_bottom_c - body_top_c;
-        assert!(body_h > 700.0, "body_h too small: {body_h}");
-        assert!(body_h < station_top_c - body_top_c + 0.001);
+    fn full_observed_rows_and_three_reports_coexist_on_typical_screens() {
+        let std = REPORT_CARD_STD_H;
+        let feat = REPORT_CARD_FEATURED_H;
+        // 使用者截圖的 1919×1001 視窗（右欄可用高度約 973px），重播＋預警＋倒數＋ML 同時顯示：
+        // 必須同時給出 5 整列觀測震度，以及完整 3 張報告卡（含首卡較大的組合）。
+        for cards in [[std, std, std], [feat, std, std]] {
+            let need = cards.iter().sum::<f32>() + 2.0 * PREVIEW_GAP;
+            for col_h in [967.0_f32, 973.0, 1000.0] {
+                let (rows, body_h) =
+                    simulate_right_column(col_h, true, true, 12, 1, true, false, &cards);
+                assert_eq!(rows, 5, "expected 5 observed rows at col_h={col_h}");
+                assert!(
+                    body_h >= need - 0.5,
+                    "3 report cards squeezed: body_h={body_h}, need={need}"
+                );
+            }
+        }
+        // 一般即時（無重播膠囊）時，即使有一張報告被選取多出按鈕列也放得下。
+        let selected_cards = [feat + REPORT_CARD_FOOTER_H, std, std];
+        let need = selected_cards.iter().sum::<f32>() + 2.0 * PREVIEW_GAP;
+        let (rows, body_h) =
+            simulate_right_column(967.0, false, true, 12, 1, true, false, &selected_cards);
+        assert_eq!(rows, 5);
+        assert!(body_h >= need - 0.5);
     }
 
     #[test]
-    fn observed_scroll_height_stays_within_budget_and_whole_rows() {
-        assert_eq!(observed_scroll_height(1000.0, 0.0, 20), 5.0 * 28.0 - 4.0);
-        assert_eq!(observed_scroll_height(1000.0, 0.0, 2), 2.0 * 28.0 - 4.0);
-        for avail in [0.0_f32, 30.0, 80.0, 120.0, 200.0, 500.0] {
-            for after in [0.0_f32, 80.0, 250.0] {
-                let h = observed_scroll_height(avail, after, 30);
-                assert!(h >= 0.0);
-                // 高度必須是整列高度 n*28 - 4（0 列時為 0），不會切半列。
-                if h > 0.0 {
-                    let n = (h + 4.0) / 28.0;
-                    assert!((n - n.round()).abs() < 0.001, "not whole rows: {h}");
-                }
-                assert!(h + after + 24.0 <= avail + 0.001 || h == 0.0);
+    fn observed_list_budget_stays_whole_rows_and_hides_when_no_room() {
+        assert_eq!(
+            observed_list_height_cap(20),
+            5.0 * OBS_ROW_STRIDE - OBS_ROW_GAP
+        );
+        assert_eq!(
+            observed_list_height_cap(2),
+            2.0 * OBS_ROW_STRIDE - OBS_ROW_GAP
+        );
+        assert_eq!(
+            observed_list_budget(1000.0, 150.0, 100.0, 20),
+            5.0 * OBS_ROW_STRIDE - OBS_ROW_GAP
+        );
+        assert_eq!(
+            observed_list_budget(1000.0, 150.0, 100.0, 2),
+            2.0 * OBS_ROW_STRIDE - OBS_ROW_GAP
+        );
+        assert_eq!(observed_list_budget(100.0, 150.0, 100.0, 20), 0.0);
+        for budget in [0.0_f32, 30.0, 80.0, 120.0, 200.0, 600.0] {
+            let h = observed_list_budget(budget, 100.0, 50.0, 30);
+            if h > 0.0 {
+                let n = (h + OBS_ROW_GAP) / OBS_ROW_STRIDE;
+                assert!((n - n.round()).abs() < 0.001);
+                assert!(h <= budget - 100.0 - 50.0 - 43.0 + 0.001);
             }
         }
     }
