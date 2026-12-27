@@ -115,7 +115,7 @@ pub fn dispatch(frame: Frame) -> Option<Event> {
                 topic::INTENSITY => return Some(Event::IntensityXml(text)),
                 topic::RTS => serde_json::from_str(&text).map(Event::Rts),
                 topic::EEW => serde_json::from_str(&text).map(Event::Eew),
-                _ => parse_report_message(&text),
+                _ => parse_report_message(&text).map(Event::Report),
             };
             match parsed {
                 Ok(event) => Some(event),
