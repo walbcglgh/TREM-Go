@@ -34,7 +34,7 @@ use trem_core::report;
 use trem_core::shake::{parse as parse_shake, ShakeReport};
 
 /// 右側面板的寬度。
-const SIDE_WIDTH: f32 = 280.0;
+const SIDE_WIDTH: f32 = 300.0;
 /// 浮動層與視窗邊緣的距離。
 const EDGE: f32 = 14.0;
 /// 測站圓點的基準半徑。
@@ -1455,7 +1455,7 @@ impl TremGo {
     }
 
     fn county_colors(&self) -> Vec<Color32> {
-        vec![theme::SURFACE_VARIANT; self.map.counties.districts.len()]
+        vec![theme::LAND; self.map.counties.districts.len()]
     }
 
     /// 震度速報中某個鄉鎮的級數。
@@ -1471,7 +1471,7 @@ impl TremGo {
     fn town_style(&self) -> (Vec<Color32>, Option<Vec<Color32>>) {
         let count = self.map.towns.districts.len();
         let Some(eew) = self.board.current(self.now_ms()) else {
-            let mut colors = vec![theme::SURFACE_VARIANT; count];
+            let mut colors = vec![theme::LAND; count];
             if self.shake_overlay_active() {
                 for (index, district) in self.map.towns.districts.iter().enumerate() {
                     let Some(code) = district.code else {
@@ -1484,7 +1484,7 @@ impl TremGo {
             }
             return (colors, None);
         };
-        let mut colors = vec![theme::SURFACE_VARIANT; count];
+        let mut colors = vec![theme::LAND; count];
         let mut strokes = vec![theme::TOWN_OUTLINE; count];
         for (index, district) in self.map.towns.districts.iter().enumerate() {
             let Some(code) = district.code else {
@@ -1738,7 +1738,8 @@ impl TremGo {
 
     /// 畫測站圓點。
     fn paint_stations(&self, painter: &egui::Painter, rect: Rect) {
-        let radius = (STATION_RADIUS * (self.view.zoom / 190.0).sqrt()).clamp(3.0, 9.0);
+        // 閒置測站小而淡，只有觸發中的測站才放大並加白框，讓地圖保持乾淨。
+        let radius = (STATION_RADIUS * (self.view.zoom / 190.0).sqrt()).clamp(2.2, 6.5);
         let cull = rect.expand(radius * 4.0);
         let eew_active = !self.board.active().is_empty();
         // 閒置「顯示地震報告」模式下只畫觸發中測站（TREM-Lite dotCount = 0）。
@@ -1779,15 +1780,11 @@ impl TremGo {
 
             let fill = match self.station_level(&station.id) {
                 Some(level) if level > 0 => theme::INTENSITY[level as usize],
-                _ if station.working => theme::STATION,
-                _ => theme::STATION_OFF,
+                _ if station.working => theme::fade(theme::STATION, 0.72),
+                _ => theme::fade(theme::STATION_OFF, 0.8),
             };
             painter.circle_filled(center, radius, fill);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0, theme::BACKGROUND.linear_multiply(0.6)),
-            );
+            painter.circle_stroke(center, radius, Stroke::new(1.0, theme::BACKGROUND));
         }
     }
 
@@ -1942,10 +1939,15 @@ impl TremGo {
         list
     }
 
-    /// EEW 資訊卡 —— 版面對齊舊版 `HomeView.vue` 的 `.home-info-box`。
+    /// EEW 資訊卡 —— 有預警時顯示狀態色大卡，閒置時只留一行淡色狀態文字。
     fn eew_card(&self, ui: &mut Ui, obs_list_h: f32) {
+        if self.board.current(self.now_ms()).is_none() {
+            self.eew_idle_status(ui);
+            return;
+        }
         egui::Frame::new()
-            .fill(theme::SURFACE)
+            .fill(theme::CARD)
+            .stroke(Stroke::new(1.0, theme::CARD_BORDER))
             .corner_radius(theme::RADIUS_BOX)
             .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
@@ -1959,6 +1961,23 @@ impl TremGo {
                     }
                 }
             });
+    }
+
+    /// 閒置狀態列 —— 沒有預警時不畫卡片，只留一行狀態文字，把視覺重量讓給地震報告。
+    fn eew_idle_status(&self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let height = eew_header_height(false);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter().with_clip_rect(rect);
+        let dot = pos2(rect.min.x + 5.0, rect.center().y);
+        painter.circle_filled(dot, 3.0, theme::fade(theme::MUTED, 0.45));
+        painter.text(
+            pos2(dot.x + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "目前無發布地震預警",
+            theme::body(12.0),
+            theme::MUTED,
+        );
     }
 
     /// 資訊卡標題 —— 依狀態上色，下面接預警內容或「目前無發布地震預警」。
@@ -2136,7 +2155,7 @@ impl TremGo {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(
                     RichText::new("最大觀測震度")
-                        .font(theme::bold(14.0))
+                        .font(theme::bold(13.0))
                         .color(theme::TEXT),
                 );
                 ui.add_space(4.0);
@@ -2287,27 +2306,23 @@ impl TremGo {
                     bar_resp.hovered(),
                     theme::ANIM_HOVER,
                 );
-                let bar_bg = theme::mix(
-                    Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 240),
-                    Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 245),
-                    bar_hover,
-                );
-                col.painter()
-                    .rect_filled(bar, CornerRadius::same(10), bar_bg);
-                col.painter().rect_stroke(
-                    bar,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)),
-                    egui::StrokeKind::Inside,
-                );
+                // 區段標題：不畫底色，只在懸停時浮現一層極淡的底色。
+                if bar_hover > 0.001 {
+                    col.painter().rect_filled(
+                        bar,
+                        theme::RADIUS_ITEM,
+                        theme::fade(theme::TEXT, 0.05 * bar_hover),
+                    );
+                }
+                let bar_fg = theme::mix(theme::MUTED, theme::TEXT, bar_hover);
                 col.painter().text(
-                    pos2(bar.min.x + 14.0, bar.center().y),
+                    pos2(bar.min.x + 6.0, bar.center().y),
                     Align2::LEFT_CENTER,
                     "地震報告",
-                    theme::bold(14.0),
-                    theme::TEXT,
+                    theme::bold(12.0),
+                    bar_fg,
                 );
-                let chevron_center = pos2(bar.max.x - 20.0, bar.center().y);
+                let chevron_center = pos2(bar.max.x - 12.0, bar.center().y);
                 let chev_tip = if expanded {
                     "收合地震報告"
                 } else {
@@ -2320,13 +2335,12 @@ impl TremGo {
                     expanded,
                     theme::ANIM_TOGGLE,
                 );
-                let arrow_color = theme::mix(theme::MUTED, theme::TEXT, bar_hover);
                 paint_chevron_angle(
                     col.painter(),
                     chevron_center,
-                    14.0,
+                    12.0,
                     std::f32::consts::FRAC_PI_2 * (1.0 - 2.0 * chevron),
-                    arrow_color,
+                    bar_fg,
                 );
                 if bar_resp.clicked() {
                     toggle = true;
@@ -2368,10 +2382,14 @@ impl TremGo {
                     if items.is_empty() {
                         let empty_h = 52.0f32.min(body_rect.height());
                         let empty = Rect::from_min_size(body_rect.min, Vec2::new(col_w, empty_h));
-                        body_ui.painter().rect_filled(
+                        body_ui
+                            .painter()
+                            .rect_filled(empty, theme::RADIUS_CARD, theme::CARD);
+                        body_ui.painter().rect_stroke(
                             empty,
-                            CornerRadius::same(12),
-                            Color32::from_rgb(0x29, 0x29, 0x29),
+                            theme::RADIUS_CARD,
+                            Stroke::new(1.0, theme::CARD_BORDER),
+                            egui::StrokeKind::Inside,
                         );
                         if body_rect.height() >= 20.0 {
                             body_ui.painter().text(
@@ -2579,7 +2597,7 @@ impl TremGo {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("ML 震度機率")
-                        .font(theme::bold(15.0))
+                        .font(theme::bold(14.0))
                         .color(theme::TEXT),
                 );
                 if !place.is_empty() {
@@ -2663,13 +2681,13 @@ impl TremGo {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("震度速報")
-                        .font(theme::bold(15.0))
+                        .font(theme::bold(14.0))
                         .color(theme::TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("第 {} 報", shake.serial))
-                            .font(theme::body(12.0))
+                            .font(theme::body(11.5))
                             .color(theme::MUTED),
                     );
                 });
@@ -2696,7 +2714,7 @@ impl TremGo {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!("最大 {} 級", theme::intensity_label(level)))
-                            .font(theme::bold(16.0))
+                            .font(theme::bold(15.0))
                             .color(theme::TEXT),
                     );
                     let status = match shake.status.as_str() {
@@ -2741,15 +2759,11 @@ impl TremGo {
 
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, STATION_CARD_H), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x2e, 242),
-        );
+        painter.rect_filled(rect, theme::RADIUS_CARD, theme::CARD);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            theme::RADIUS_CARD,
+            Stroke::new(1.0, theme::CARD_BORDER),
             egui::StrokeKind::Inside,
         );
 
@@ -2758,8 +2772,8 @@ impl TremGo {
             pos2(rect.min.x + 12.0, header_y),
             Align2::LEFT_CENTER,
             "即時地動資料",
-            theme::bold(12.5),
-            theme::fade(theme::TEXT, 0.85),
+            theme::bold(12.0),
+            theme::MUTED,
         );
 
         let badge = Rect::from_min_size(
@@ -2784,7 +2798,7 @@ impl TremGo {
 
         let text_x = badge.max.x + 12.0;
         let text_w = (rect.max.x - 12.0 - text_x).max(0.0);
-        let name_font = theme::bold(16.0);
+        let name_font = theme::bold(15.0);
         let name = truncate_to_width(painter, &place, &name_font, text_w);
         painter.text(
             pos2(text_x, rect.min.y + 50.0),
@@ -2803,7 +2817,7 @@ impl TremGo {
             pos2(text_x, rect.min.y + 72.0),
             Align2::LEFT_CENTER,
             format!("震度 {raw_i}"),
-            theme::bold(13.5),
+            theme::bold(13.0),
             theme::TEXT,
         );
         painter.text(
@@ -2817,7 +2831,7 @@ impl TremGo {
             pos2(rect.max.x - 12.0, rect.min.y + 93.0),
             Align2::RIGHT_CENTER,
             id.as_str(),
-            theme::body(10.5),
+            theme::body(11.0),
             theme::FAINT,
         );
     }
@@ -4062,18 +4076,18 @@ impl TremGo {
         const LEVEL_RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
         let (rect, response) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(18), theme::SURFACE);
+        painter.rect_filled(rect, theme::RADIUS_CARD, theme::SURFACE);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(18),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+            theme::RADIUS_CARD,
+            Stroke::new(1.0, theme::CARD_BORDER),
             egui::StrokeKind::Inside,
         );
 
         painter.vline(
             rect.center().x,
             (rect.min.y + 17.0)..=(rect.max.y - 17.0),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            Stroke::new(1.0, theme::fade(theme::TEXT, 0.12)),
         );
 
         let level_color = match self.rts_info.level {
@@ -4097,7 +4111,7 @@ impl TremGo {
                 Align2::CENTER_CENTER,
                 *label,
                 theme::body(11.0),
-                theme::fade(theme::TEXT, 0.88),
+                theme::MUTED,
             );
             let (text, font) = fit_text(painter, value, theme::bold, &[21.0, 19.0, 17.0], 42.0);
             painter.text(
@@ -4112,7 +4126,7 @@ impl TremGo {
             response.on_hover_text("level：全臺即時地動整體搖晃程度\ntrigger：目前觸發的測站數");
     }
 
-    /// 左下角的時間 —— 重播時顯示重播時鐘（黃色），回到即時就恢復白字。
+    /// 左下角的時間與連線狀態膠囊 —— 重播時顯示重播時鐘（黃色），回到即時就恢復白字。
     fn bottom_left(&self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("bottom-left"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE))
@@ -4122,34 +4136,60 @@ impl TremGo {
                 } else {
                     (clock::now(), theme::TEXT)
                 };
-                ui.label(RichText::new(text).font(theme::body(15.0)).color(color));
+                let dot_color = self.connection.status_color();
+                let tip = match self.connection.status_hint() {
+                    Some(hint) => format!("{}\n{}", self.connection.status_label(), hint),
+                    None => self.connection.status_label().to_string(),
+                };
+                let response = egui::Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                    .corner_radius(theme::RADIUS_PILL)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+                            ui.label(RichText::new(text).font(theme::body(13.0)).color(color));
+                        });
+                    })
+                    .response;
+                let _ = response.on_hover_text(tip);
             });
     }
 
-    /// 震度圖例 —— 固定顯示。
+    /// 震度圖例 —— 固定顯示在左下角，包在玻璃膠囊裡。
     fn legend(&self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("legend"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE - 28.0))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE - 36.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for level in 1..=9u8 {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(4),
-                            theme::INTENSITY[level as usize],
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            theme::intensity_label(level),
-                            theme::body(11.0),
-                            theme::intensity_text_color(level),
-                        );
-                    }
-                });
+                egui::Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                    .corner_radius(theme::RADIUS_PILL)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for level in 1..=9u8 {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    theme::INTENSITY[level as usize],
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    theme::intensity_label(level),
+                                    theme::body(11.0),
+                                    theme::intensity_text_color(level),
+                                );
+                            }
+                        });
+                    });
             });
     }
 
@@ -4242,7 +4282,8 @@ impl TremGo {
             .fixed_pos(pos + Vec2::new(14.0, 14.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
                     .corner_radius(theme::RADIUS_ITEM)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
@@ -4517,7 +4558,13 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, badge: Option<usize>) 
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 80.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, theme::RADIUS_BOX, theme::SURFACE);
+    painter.rect_filled(rect, theme::RADIUS_BOX, theme::CARD);
+    painter.rect_stroke(
+        rect,
+        theme::RADIUS_BOX,
+        Stroke::new(1.0, theme::CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
 
     // 標題列：左邊「所在地預估」，多場預警時右邊顯示編號。
     let header_cy = rect.min.y + 16.0;
@@ -4526,7 +4573,7 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, badge: Option<usize>) 
         Align2::LEFT_CENTER,
         "所在地預估",
         theme::body(11.5),
-        theme::fade(theme::TEXT, 0.65),
+        theme::MUTED,
     );
     if let Some(index) = badge {
         let badge_center = pos2(rect.max.x - 21.0, header_cy);
@@ -4583,7 +4630,7 @@ fn wave_timer_card(ui: &mut Ui, estimate: &LocalEstimate, badge: Option<usize>) 
             Align2::LEFT_CENTER,
             name,
             theme::body(11.5),
-            theme::fade(theme::TEXT, 0.6),
+            theme::MUTED,
         );
         let value = if left > 0 {
             left.to_string()
@@ -4754,10 +4801,11 @@ fn observed_row(ui: &mut Ui, item: &Observed) {
     );
 }
 
-/// 卡片外框。
+/// 卡片外框 —— 玻璃面板：半透明底、細亮邊、統一圓角與內距。
 fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(theme::SURFACE_VARIANT)
+        .fill(theme::CARD)
+        .stroke(Stroke::new(1.0, theme::CARD_BORDER))
         .corner_radius(theme::RADIUS_CARD)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -4882,6 +4930,8 @@ fn circle_button(ui: &mut Ui, glyph: &str) -> Response {
     let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
     let fill = theme::mix(fill, theme::SURFACE.linear_multiply(1.5), press);
     ui.painter().circle_filled(rect.center(), 20.0, fill);
+    ui.painter()
+        .circle_stroke(rect.center(), 20.0, Stroke::new(1.0, theme::CARD_BORDER));
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -5814,7 +5864,7 @@ fn report_drawer_item(
         .on_hover_text(item.loc.as_str());
     let body = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + body_h));
     let painter = ui.painter().with_clip_rect(rect);
-    let radius = CornerRadius::same(12);
+    let radius = theme::RADIUS_CARD;
     let selected_t = anim_bool(
         ui.ctx(),
         card_id.with("selected"),
@@ -5827,14 +5877,10 @@ fn report_drawer_item(
         response.hovered(),
         theme::ANIM_HOVER,
     );
-    let fill = theme::mix(
-        Color32::from_rgb(0x29, 0x29, 0x29),
-        Color32::from_rgb(0x2e, 0x2e, 0x2e),
-        hover_t * (1.0 - selected_t),
-    );
-    let fill = theme::mix(fill, Color32::from_rgb(0x32, 0x32, 0x36), selected_t);
+    let fill = theme::mix(theme::CARD, theme::CARD_HOVER, hover_t * (1.0 - selected_t));
+    let fill = theme::mix(fill, theme::CARD_SELECTED, selected_t);
     painter.rect_filled(rect, radius, fill);
-    let idle_border = Color32::from_rgba_unmultiplied(255, 255, 255, 0x22);
+    let idle_border = theme::CARD_BORDER;
     let border = if replaying {
         if (now / 700).is_multiple_of(2) {
             Stroke::new(1.5, theme::EEW_WARN)
@@ -5844,7 +5890,7 @@ fn report_drawer_item(
     } else {
         Stroke::new(
             1.0 + 0.5 * selected_t,
-            theme::mix(idle_border, theme::WAVE_P, selected_t),
+            theme::mix(idle_border, theme::ACCENT, selected_t),
         )
     };
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
@@ -5862,19 +5908,19 @@ fn report_drawer_item(
             58.0,
             13,
             32.0,
-            &[19.0, 18.0, 17.0, 16.0, 15.0, 14.0],
+            &[18.0, 17.0, 16.0, 15.0, 14.0, 13.0],
             12.0,
-            22.0,
-            13.0,
+            20.0,
+            12.5,
         )
     } else {
         (
             46.0,
             10,
             23.0,
-            &[15.5, 15.0, 14.5, 14.0, 13.0, 12.0],
+            &[14.5, 14.0, 13.5, 13.0, 12.5, 12.0],
             11.5,
-            16.0,
+            15.5,
             11.5,
         )
     };
@@ -5970,7 +6016,7 @@ fn report_drawer_item(
         painter.hline(
             (body.min.x + 1.0)..=(body.max.x - 1.0),
             body.max.y,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x16)),
+            Stroke::new(1.0, theme::fade(theme::TEXT, 0.08)),
         );
         let labels: [(&str, ReportRowAction); 2] = [
             ("報告", ReportRowAction::Web),
@@ -5997,11 +6043,11 @@ fn report_drawer_item(
                 btn_resp.is_pointer_button_down_on(),
             );
             let btn_fill = theme::mix(
-                Color32::from_rgb(0x3f, 0x3f, 0x44),
-                Color32::from_rgb(0x4c, 0x4c, 0x50),
+                theme::SURFACE,
+                theme::SURFACE.linear_multiply(1.25),
                 btn_hover,
             );
-            let btn_fill = theme::mix(btn_fill, Color32::from_rgb(0x22, 0x22, 0x24), btn_press);
+            let btn_fill = theme::mix(btn_fill, theme::DETAIL, btn_press);
             painter.rect_filled(btn_rect, CornerRadius::same(7), btn_fill);
             painter.text(
                 btn_rect.center(),

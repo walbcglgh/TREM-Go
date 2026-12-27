@@ -462,7 +462,7 @@ fn push_layer(
     );
 
     for (index, district) in layer.districts.iter().enumerate() {
-        let color = colors.get(index).copied().unwrap_or(theme::SURFACE_VARIANT);
+        let color = colors.get(index).copied().unwrap_or(theme::LAND);
         // 每區不同的邊框色（EEW 時 CWA 公布的區域用白框）。
         let district_stroke = match stroke_colors {
             Some(list) => Stroke::new(1.0, list.get(index).copied().unwrap_or(theme::BORDER_TOWN)),
@@ -854,8 +854,8 @@ mod tests {
             hide_counties: false,
             force_towns: true,
         };
-        let county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
-        let town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
+        let county_colors = vec![theme::LAND; map.counties.districts.len()];
+        let town_colors = vec![theme::LAND; map.towns.districts.len()];
         let style = MapStyle {
             county_colors: &county_colors,
             town_colors: &town_colors,
