@@ -1,52 +1,48 @@
-//! 配色與字體 —— TREM-Go 的設計系統。
+//! 配色與字體 —— 沿用 TREM-Tauri 舊版的平面灰階設計系統，並參考 TREM-Lite 的實心面板層次。
 //!
-//! 深色藍灰底、玻璃卡片、單一強調色；顏色只用來表達資料（震度、警報、測站），
-//! 介面本體保持中性。表面、邊框、圓角都集中在這裡，元件不再各自手寫色值。
+//! 不用半透明玻璃、模糊或陰影：所有面板都是不透明的中性灰，靠深淺層次、
+//! 圓角與文字粗細堆出階層。海域 `BACKGROUND` → 右側面板 `PANEL` → 卡片 `CARD` →
+//! 事件卡 `SURFACE`，一層比一層亮。
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, Visuals};
 
 /// 應用程式背景（地圖的海域）。
-pub const BACKGROUND: Color32 = Color32::from_rgb(0x0f, 0x13, 0x19);
-/// 背景變體 —— 周邊國家的陸地。
-pub const BACKGROUND_VARIANT: Color32 = Color32::from_rgb(0x16, 0x1b, 0x22);
-/// 臺灣陸地的預設填色。
-pub const LAND: Color32 = Color32::from_rgb(0x25, 0x2b, 0x34);
-/// 玻璃卡片底色 —— 半透明，浮在地圖上會透出一點底圖。
-pub const CARD: Color32 = Color32::from_rgba_unmultiplied_const(0x18, 0x1c, 0x23, 226);
+pub const BACKGROUND: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+/// 背景變體 —— 周邊國家的陸地、卡片內層區塊。
+pub const BACKGROUND_VARIANT: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x2e);
+/// 卡片底色 —— 臺灣陸地、EEW 卡片內層區塊。
+pub const SURFACE_VARIANT: Color32 = Color32::from_rgb(0x38, 0x38, 0x38);
+/// 表面 —— 事件卡（EEW、所在地預估）、按鈕、工具列。
+pub const SURFACE: Color32 = Color32::from_rgb(0x4d, 0x4d, 0x4d);
+/// 右側資訊欄的實心底板。
+pub const PANEL: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x2e);
+/// 資訊欄內的卡片（地震報告、即時地動資料、ML 機率、震度速報）。
+pub const CARD: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
 /// 卡片懸停底色。
-pub const CARD_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(0x1f, 0x24, 0x2d, 236);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
 /// 卡片選取底色。
-pub const CARD_SELECTED: Color32 = Color32::from_rgba_unmultiplied_const(0x20, 0x26, 0x31, 242);
-/// 卡片邊框 —— 極淡的白色細線。
-pub const CARD_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 22);
-/// 表面 —— 卡片內的按鈕、膠囊、列表項。
-pub const SURFACE: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3b);
-/// 卡片內層區塊（比卡片深一階的面板底色）。
-pub const SURFACE_VARIANT: Color32 = Color32::from_rgb(0x1d, 0x22, 0x2a);
+pub const CARD_SELECTED: Color32 = Color32::from_rgb(0x46, 0x46, 0x46);
 
 /// 主要文字。
-pub const TEXT: Color32 = Color32::from_rgb(0xf4, 0xf6, 0xfa);
+pub const TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 /// 次要文字（時間、單位、說明）。
-pub const MUTED: Color32 = Color32::from_rgb(0xb7, 0xbf, 0xcc);
+pub const MUTED: Color32 = Color32::from_rgb(0xc2, 0xc2, 0xc2);
 /// 更弱的文字（編號、註記）。
-pub const FAINT: Color32 = Color32::from_rgb(0x7e, 0x87, 0x96);
+pub const FAINT: Color32 = Color32::from_rgb(0x9e, 0x9e, 0x9e);
 
 /// 縣市邊界線。
-pub const BORDER: Color32 = Color32::from_rgb(0x3a, 0x43, 0x50);
+pub const BORDER: Color32 = Color32::from_rgb(0x6e, 0x6e, 0x6e);
 /// 鄉鎮邊界線（比縣市淡）。
-pub const BORDER_TOWN: Color32 = Color32::from_rgb(0x2d, 0x35, 0x41);
-/// EEW 時的鄉鎮邊框色。
-pub const TOWN_OUTLINE: Color32 = Color32::from_rgb(0x8f, 0x9b, 0xb0);
-
-/// 強調色 —— 選取、聚焦等互動狀態。
-pub const ACCENT: Color32 = Color32::from_rgb(0x6f, 0xb7, 0xff);
+pub const BORDER_TOWN: Color32 = Color32::from_rgb(0x52, 0x52, 0x52);
+/// EEW 時的鄉鎮邊框色（舊版 `fill-outline-color` 的 `#8691a4`）。
+pub const TOWN_OUTLINE: Color32 = Color32::from_rgb(0x86, 0x91, 0xa4);
 
 /// 警報紅 —— EEW 卡片外框與波前圓。
-pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x2d, 0x2d);
+pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
 /// 測站平常的藍點。
-pub const STATION: Color32 = Color32::from_rgb(0x4c, 0x78, 0xff);
+pub const STATION: Color32 = Color32::from_rgb(0x00, 0x2b, 0xff);
 /// 沒在運作的測站。
-pub const STATION_OFF: Color32 = Color32::from_rgb(0x4a, 0x51, 0x5d);
+pub const STATION_OFF: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x6b);
 
 /// P 波波前圓（舊版 `#6bf`）。
 pub const WAVE_P: Color32 = Color32::from_rgb(0x66, 0xbb, 0xff);
@@ -59,10 +55,10 @@ pub const WAVE_S_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
 pub const EEW_WARN: Color32 = Color32::from_rgb(0xff, 0xbb, 0x00);
 /// EEW 資訊卡的標題底色：警報（舊版 `#f22`）。
 pub const EEW_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
-/// EEW 資訊卡的標題底色：取消。
-pub const EEW_CANCEL: Color32 = Color32::from_rgb(0x4b, 0x55, 0x63);
-/// EEW 卡片內層的深色區塊。
-pub const DETAIL: Color32 = Color32::from_rgb(0x12, 0x16, 0x1c);
+/// EEW 資訊卡的標題底色：取消（舊版 `#505050`）。
+pub const EEW_CANCEL: Color32 = Color32::from_rgb(0x50, 0x50, 0x50);
+/// EEW 卡片內層的深色區塊（舊版 `#222`）。
+pub const DETAIL: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
 /// 規模色條（舊版 `#c800c0`）。
 pub const MAG_BAR: Color32 = Color32::from_rgb(0xc8, 0x00, 0xc0);
 /// 深度色條（舊版 `#ff1f00`）。
@@ -155,18 +151,20 @@ pub const ANIM_PRESS: f32 = 0.06;
 /// 開關撥桿、分頁選取、箭頭方向等狀態切換。
 pub const ANIM_TOGGLE: f32 = 0.16;
 
+/// 右側資訊欄底板圓角。
+pub const RADIUS_PANEL: CornerRadius = CornerRadius::same(14);
 /// 卡片圓角。
 pub const RADIUS_CARD: CornerRadius = CornerRadius::same(12);
-/// EEW 資訊卡外框圓角。
-pub const RADIUS_BOX: CornerRadius = CornerRadius::same(18);
-/// EEW 資訊卡標題內層圓角。
-pub const RADIUS_INNER: CornerRadius = CornerRadius::same(14);
-/// EEW 震度方塊圓角（72px 方塊的 25%）。
-pub const RADIUS_INTENSITY_BOX: CornerRadius = CornerRadius::same(18);
-/// 膠囊按鈕圓角。
-pub const RADIUS_PILL: CornerRadius = CornerRadius::same(18);
-/// 列表項圓角。
-pub const RADIUS_ITEM: CornerRadius = CornerRadius::same(10);
+/// 事件卡外框圓角（EEW、所在地預估）。
+pub const RADIUS_BOX: CornerRadius = CornerRadius::same(12);
+/// 卡片內層區塊圓角。
+pub const RADIUS_INNER: CornerRadius = CornerRadius::same(10);
+/// 震度方塊圓角（72px 方塊）。
+pub const RADIUS_INTENSITY_BOX: CornerRadius = CornerRadius::same(12);
+/// 按鈕、提示列等控制項圓角。
+pub const RADIUS_CONTROL: CornerRadius = CornerRadius::same(8);
+/// 列表項、小區塊圓角。
+pub const RADIUS_ITEM: CornerRadius = CornerRadius::same(8);
 /// 震度色塊圓角。
 pub const RADIUS_BADGE: CornerRadius = CornerRadius::same(10);
 
@@ -186,7 +184,7 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FONT_LATO_BOLD.into()))
 }
 
-/// 建立與設計系統一致的深色 Visuals。
+/// 建立與舊版一致的深色 Visuals。
 pub fn visuals() -> Visuals {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BACKGROUND;
@@ -194,12 +192,12 @@ pub fn visuals() -> Visuals {
     visuals.extreme_bg_color = BACKGROUND;
     visuals.faint_bg_color = BACKGROUND_VARIANT;
     visuals.override_text_color = Some(TEXT);
-    visuals.window_stroke = Stroke::new(1.0, CARD_BORDER);
+    visuals.window_stroke = Stroke::NONE;
     visuals.window_corner_radius = RADIUS_CARD;
-    visuals.selection.bg_fill = ACCENT.linear_multiply(0.4);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.selection.bg_fill = STATION.linear_multiply(0.6);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x8f, 0xd3, 0xff));
 
-    // 扁平設計：所有狀態的陰影都關掉。
+    // 舊版是扁平設計：所有狀態的陰影都關掉。
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -207,7 +205,7 @@ pub fn visuals() -> Visuals {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = RADIUS_PILL;
+        widget.corner_radius = RADIUS_CONTROL;
         widget.bg_stroke = Stroke::NONE;
         widget.expansion = 0.0;
     }
