@@ -120,7 +120,8 @@ pub struct ReportListItem {
 /// `eq.report.v1` 的一則訊息。`data` 是一筆報告，欄位未逐一驗證。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReportMessage {
-    pub reason: u32,
+    #[serde(default)]
+    pub reason: i32,
     pub data: serde_json::Value,
 }
 
@@ -273,6 +274,20 @@ mod tests {
         let record: StationRecord = serde_json::from_str(raw).unwrap();
         assert_eq!(record.loc_code, None);
         assert_eq!(record.id, "1A3383C");
+    }
+
+    #[test]
+    fn parses_stream_report_without_top_level_int() {
+        // eq.report.v1 的 data 是清單列加上鄉鎮明細，沒有頂層 int／md5／trem。
+        let raw = r#"{"id":"115000-2026-1227-215610","lat":23.72,"lon":121.4,
+            "depth":14.6,"loc":"花蓮縣政府西南方 37.3 公里","mag":3.5,
+            "time":1798379770000,
+            "list":{"花蓮縣":{"int":3,"town":{"西林":{"lat":23.81,"lon":121.44,"int":3}}}}}"#;
+        let report: Report = serde_json::from_str(raw).unwrap();
+        assert_eq!(report.id, "115000-2026-1227-215610");
+        assert_eq!(report.trem, None);
+        assert_eq!(report.list["花蓮縣"].int, 3);
+        assert_eq!(report.list["花蓮縣"].town["西林"].int, 3);
     }
 
     #[test]

@@ -115,7 +115,7 @@ pub fn dispatch(frame: Frame) -> Option<Event> {
                 topic::INTENSITY => return Some(Event::IntensityXml(text)),
                 topic::RTS => serde_json::from_str(&text).map(Event::Rts),
                 topic::EEW => serde_json::from_str(&text).map(Event::Eew),
-                _ => serde_json::from_str(&text).map(Event::Report),
+                _ => parse_report_message(&text),
             };
             match parsed {
                 Ok(event) => Some(event),
@@ -131,6 +131,18 @@ fn bad(name: &str, error: impl std::fmt::Display) -> Event {
         event: name.to_string(),
         error: error.to_string(),
     }
+}
+
+/// 解析 `eq.report.v1`：`reason` 型別寬容（缺省為 0），`data` 原樣保留給呼叫端解析，
+/// 避免外層格式小變動就讓整則報告被丟掉、也連帶跳過後續的清單刷新。
+fn parse_report_message(text: &str) -> Result<ReportMessage, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let reason = value
+        .get("reason")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0) as i32;
+    let data = value.get("data").cloned().unwrap_or(value.clone());
+    Ok(ReportMessage { reason, data })
 }
 
 /// 串流錯誤。
@@ -270,6 +282,22 @@ mod tests {
             Event::IntensityXml(text) => assert_eq!(text, xml),
             other => panic!("預期 IntensityXml，得到 {other:?}"),
         }
+    }
+
+    #[test]
+    fn report_message_tolerates_missing_or_string_reason() {
+        let payload = r#"{"reason":"1","data":{"id":"x","list":{}}}"#;
+        let frame = packed(topic::REPORT, payload);
+        match dispatch(frame).unwrap() {
+            Event::Report(message) => {
+                assert_eq!(message.reason, 0);
+                assert_eq!(message.data["id"], "x");
+            }
+            other => panic!("預期 Report，得到 {other:?}"),
+        }
+
+        let frame = packed(topic::REPORT, r#"{"data":{"id":"y"}}"#);
+        assert!(matches!(dispatch(frame), Some(Event::Report(_))));
     }
 
     #[test]

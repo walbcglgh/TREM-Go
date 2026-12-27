@@ -66,16 +66,16 @@ pub fn parse(xml: &str) -> Result<ShakeReport, Error> {
                     level = attr(&e, "level")?
                         .and_then(|code| level_code(&code))
                         .filter(|&level| level >= 1);
+                } else if name.as_slice() == b"Town" {
+                    // 伺服器用 Go 的 encoding/xml 產生 `<Town code="975"></Town>`（非自閉合），
+                    // 所以 Start 與 Empty 都要收。
+                    push_town(&mut area, level, &e)?;
                 }
                 stack.push(name);
             }
             XmlEvent::Empty(e) => {
                 if e.name().as_ref() == b"Town" {
-                    if let (Some(level), Some(code)) =
-                        (level, attr(&e, "code")?.and_then(|c| c.parse().ok()))
-                    {
-                        area.entry(level).or_default().push(code);
-                    }
+                    push_town(&mut area, level, &e)?;
                 }
             }
             XmlEvent::Text(e) => {
@@ -183,6 +183,17 @@ pub fn parse_value(value: &serde_json::Value) -> Vec<ShakeReport> {
         .collect()
 }
 
+fn push_town(
+    area: &mut HashMap<u8, Vec<u32>>,
+    level: Option<u8>,
+    e: &BytesStart<'_>,
+) -> Result<(), Error> {
+    if let (Some(level), Some(code)) = (level, attr(e, "code")?.and_then(|c| c.parse().ok())) {
+        area.entry(level).or_default().push(code);
+    }
+    Ok(())
+}
+
 fn attr(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, Error> {
     for attribute in e.attributes() {
         let attribute = attribute?;
@@ -267,6 +278,18 @@ mod tests {
         assert_eq!(report.area[&2], vec![100, 101]);
         assert_eq!(report.area[&1], vec![972]);
         assert!(!report.area.contains_key(&0), "0 級不列入");
+    }
+
+    #[test]
+    fn parses_non_self_closing_towns() {
+        // 實際 SSE 的 XML 由 Go encoding/xml 產生，Town 是 `<Town code="975"></Town>`。
+        let xml = r#"<Report><Head><EventID>20261227215616</EventID><InfoType>最終</InfoType>
+            <Serial>2</Serial></Head><Body><Area level="1"><Town code="975"></Town></Area>
+            <Area level="0"><Town code="100"></Town></Area></Body></Report>"#;
+        let report = parse(xml).unwrap();
+        assert_eq!(report.max, 1);
+        assert_eq!(report.area[&1], vec![975]);
+        assert!(!report.area.contains_key(&0));
     }
 
     #[test]

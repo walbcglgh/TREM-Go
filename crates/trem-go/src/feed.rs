@@ -171,7 +171,7 @@ async fn run(
     mut commands: UnboundedReceiver<FeedCommand>,
 ) {
     fetch_stations(&http, tx).await;
-    fetch_reports(&http, tx).await;
+    fetch_reports(&http, tx.clone()).await;
     wake();
 
     let mut replay: Option<ReplaySession> = None;
@@ -186,7 +186,7 @@ async fn run(
             );
             match run_file_replay(tx, wake, &mut commands, &frames).await {
                 FileOutcome::Done => {
-                    fetch_reports(&http, tx).await;
+                    fetch_reports(&http, tx.clone()).await;
                     wake();
                 }
                 FileOutcome::Switch(request) => replay = Some(ReplaySession::new(request)),
@@ -198,7 +198,7 @@ async fn run(
             match run_replay(&http, tx, wake, &mut commands, session).await {
                 ReplayOutcome::Done => {
                     // 重播期間可能出了新報告，回到即時前補抓一次清單。
-                    fetch_reports(&http, tx).await;
+                    fetch_reports(&http, tx.clone()).await;
                     wake();
                 }
                 ReplayOutcome::Switch(next) => replay = Some(next),
@@ -256,18 +256,25 @@ async fn run_live(
             },
             event = live.next() => match event {
                 LiveEvent::Event(event) => {
-                    // 收到報告事件就重新抓清單 —— 報告是完整快照，不保證逐筆推送。
-                    let refresh = matches!(event, Event::Report(_));
+                    // 收到報告事件就重新抓清單 —— 報告是完整快照，不保證逐筆推送；
+                    // 連外層解析失敗（Event::Bad）也照樣刷新，避免整筆更新被跳過。
+                    let refresh = match &event {
+                        Event::Report(_) => true,
+                        Event::Bad { event, .. } => event.as_str() == topic::REPORT,
+                        _ => false,
+                    };
                     let _ = tx.send(FeedMessage::Event(event));
                     wake();
                     if refresh {
-                        fetch_reports(http, tx).await;
-                        wake();
+                        spawn_fetch_reports(http, tx, wake);
                     }
                 }
                 LiveEvent::Connected { .. } => {
                     let _ = tx.send(FeedMessage::Connected);
                     wake();
+                    // 伺服器不會重送連線前的舊報告；每次（重新）連上都補抓一次清單，
+                    // 對齊 TREM-Lite 在 StreamUp 時抓清單的做法，避免斷線期間漏掉新報告。
+                    spawn_fetch_reports(http, tx, wake);
                 }
                 LiveEvent::Reconnecting { delay, .. } => {
                     let _ = tx.send(FeedMessage::Reconnecting { delay });
@@ -588,8 +595,19 @@ async fn fetch_stations(http: &reqwest::Client, tx: &Sender<FeedMessage>) {
     }
 }
 
+/// 在背景補抓一次報告清單，不阻塞 SSE 事件讀取。
+fn spawn_fetch_reports(http: &reqwest::Client, tx: &Sender<FeedMessage>, wake: &Wake) {
+    let http = http.clone();
+    let tx = tx.clone();
+    let wake = Arc::clone(wake);
+    tokio::spawn(async move {
+        fetch_reports(&http, tx).await;
+        wake();
+    });
+}
+
 /// 抓報告清單，順便抓最新一筆的明細讓閒置地圖能立刻畫出震央與鄉鎮震度。
-async fn fetch_reports(http: &reqwest::Client, tx: &Sender<FeedMessage>) {
+async fn fetch_reports(http: &reqwest::Client, tx: Sender<FeedMessage>) {
     let mut pool = HostPool::new(&CORE_HOSTS);
     for _ in 0..CORE_HOSTS.len() {
         let host = pool.current();

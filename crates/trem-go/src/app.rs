@@ -62,6 +62,10 @@ const REPORT_DETAIL_CAP: usize = 64;
 const FOCUS_MAX_ZOOM: f32 = 360.0;
 /// RTS 觸發後讓閒置報告讓位的毫秒數（TREM-Lite `15000`）。
 const RTS_REPORT_HOLD_MS: u64 = 15_000;
+/// 震度速報佔據地圖的毫秒數（TREM-Lite `INTENSITY_SHOWN_MS` 7500 ms）。
+const SHAKE_OVERLAY_MS: u64 = 7_500;
+/// 震度速報的保留毫秒數（TREM-Lite `EXPIRY_TIME` 600000 ms）。
+const SHAKE_EXPIRY_MS: u64 = 600_000;
 
 // 設定視窗色票（對齊 TREM-Lite `globals.css` 的設定區段）。
 const SET_BG: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x1f);
@@ -293,7 +297,9 @@ impl UpdateState {
 /// 自動對焦的目標類別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FocusMode {
-    /// 進行中的事件（震度速報、EEW 或 RTS 觸發測站）—— 觸發集合改變時對焦一次。
+    /// 震度速報剛發布的短暫地圖覆蓋 —— 對焦鄉鎮範圍，結束後改對焦地震報告。
+    Shake,
+    /// 進行中的事件（EEW 或 RTS 觸發測站）—— 觸發集合改變時對焦一次。
     Event,
     /// 閒置時的報告 —— 只在新報告出現時對焦一次。
     Report,
@@ -401,6 +407,10 @@ pub struct TremGo {
     selected_report: Option<String>,
     /// 最新的震度速報（收到更新報數才覆蓋）。
     shake: Option<ShakeReport>,
+    /// 震度速報地圖覆蓋的起始時間（本機毫秒）—— 覆蓋只維持 [`SHAKE_OVERLAY_MS`]。
+    shake_shown_ms: u64,
+    /// 自動對焦是否正鎖在震度速報的短暫覆蓋上。
+    shake_focusing: bool,
     connection: Connection,
     /// 滑鼠懸停的鄉鎮（`map.towns` 的索引）與畫面座標。
     hovered_town: Option<(usize, Pos2)>,
@@ -515,6 +525,8 @@ impl TremGo {
             report_details: HashMap::new(),
             selected_report: None,
             shake: None,
+            shake_shown_ms: 0,
+            shake_focusing: false,
             connection: Connection::Connecting,
             hovered_town: None,
             map_rect: Rect::NOTHING,
@@ -638,6 +650,7 @@ impl TremGo {
         self.selected_report = None;
         self.report_fit_pending = false;
         self.focusing_event = false;
+        self.shake_focusing = false;
         self.focus_event_key.clear();
         self.focused_report = self.idle_report_focus_key();
         if self.map_rect.width() > 0.0 && self.map_rect.height() > 0.0 {
@@ -652,9 +665,9 @@ impl TremGo {
 
     /// 依目前事件計算自動對焦範圍（對齊 TREM-Lite `focus.ts` 的點集合，不追著波前圓縮放）。
     ///
-    /// 優先順序：震度速報鄉鎮點 → EEW 震央與 RTS 觸發測站點 → 閒置報告震央與鄉鎮點 → 臺灣全圖。
+    /// 優先順序：震度速報短暫覆蓋鄉鎮點 → EEW 震央與 RTS 觸發測站點 → 閒置報告震央與鄉鎮點 → 臺灣全圖。
     fn auto_focus_plan(&self) -> (Rect, String, FocusMode) {
-        if let Some(shake) = &self.shake {
+        if let Some(shake) = self.shake.as_ref().filter(|_| self.shake_overlay_active()) {
             let mut bounds: Option<Rect> = None;
             for town in &self.towns {
                 if shake.area.values().any(|codes| codes.contains(&town.code)) {
@@ -669,7 +682,7 @@ impl TremGo {
                 return (
                     expand_bounds(bounds, 0.12),
                     format!("shake:{}:{}", shake.id, shake.serial),
-                    FocusMode::Event,
+                    FocusMode::Shake,
                 );
             }
         }
@@ -767,6 +780,7 @@ impl TremGo {
             }
             self.focus_event_key.clear();
             self.focusing_event = false;
+            self.shake_focusing = false;
             self.step_focus_target(ctx);
             return;
         }
@@ -774,13 +788,24 @@ impl TremGo {
             self.focus_target = None;
             self.focus_event_key.clear();
             self.focusing_event = false;
+            self.shake_focusing = false;
             return;
         }
 
         let (bounds, key, mode) = self.auto_focus_plan();
         match mode {
+            FocusMode::Shake => {
+                self.focusing_event = false;
+                self.focused_report = None;
+                self.shake_focusing = true;
+                if key != self.focus_event_key {
+                    self.focus_event_key = key;
+                    self.focus_target = self.fit_target(bounds, 64.0);
+                }
+            }
             FocusMode::Event => {
                 self.focusing_event = true;
+                self.shake_focusing = false;
                 self.focused_report = None;
                 if key != self.focus_event_key {
                     self.focus_event_key = key;
@@ -789,20 +814,23 @@ impl TremGo {
             }
             FocusMode::Report => {
                 let came_from_event = self.focusing_event;
+                let came_from_shake = std::mem::take(&mut self.shake_focusing);
                 self.focusing_event = false;
                 self.focus_event_key.clear();
                 if came_from_event {
                     // 事件結束先回臺灣全圖，不要馬上跳到某筆報告。
                     self.focused_report = Some(key);
                     self.focus_target = self.taiwan_target();
-                } else if self.focused_report.as_deref() != Some(key.as_str()) {
+                } else if came_from_shake || self.focused_report.as_deref() != Some(key.as_str()) {
+                    // 震度速報短暫覆蓋結束（或出現新報告）時，直接對焦到目前報告。
                     self.focused_report = Some(key);
                     self.focus_target = self.fit_target(bounds, 64.0);
                 }
             }
             FocusMode::Taiwan => {
+                let came_from_shake = std::mem::take(&mut self.shake_focusing);
                 self.focus_event_key.clear();
-                if self.focusing_event {
+                if self.focusing_event || came_from_shake {
                     self.focusing_event = false;
                     self.focus_target = self.taiwan_target();
                 }
@@ -844,7 +872,7 @@ impl TremGo {
                     };
                 }
                 FeedMessage::Stations(records) => self.set_stations(records),
-                FeedMessage::Reports(list) => self.reports = list,
+                FeedMessage::Reports(list) => self.merge_reports(list),
                 FeedMessage::ReportDetail(detail) => {
                     self.cache_report_detail(*detail);
                     self.revision += 1;
@@ -901,6 +929,14 @@ impl TremGo {
         }
     }
 
+    /// 用伺服器清單更新報告列表，但保留比清單最新一筆還新的暫存列。
+    ///
+    /// `eq.report.v1` 即時推送的報告可能還沒入庫，接著抓回來的清單不含它；
+    /// 直接覆蓋會讓剛出現的新報告消失，所以把較新的既有列合併保留。
+    fn merge_reports(&mut self, list: Vec<ReportListItem>) {
+        self.reports = merge_report_rows(list, &self.reports);
+    }
+
     /// 目前的時間（毫秒）—— 重播時是重播時鐘，否則就是本機時鐘。
     fn now_ms(&self) -> u64 {
         match &self.replay {
@@ -909,29 +945,51 @@ impl TremGo {
         }
     }
 
-    /// 套用一則震度速報：同一場看報數，不同場看 id。
+    /// 套用一則震度速報：同一場看報數（嚴格更新才覆蓋），不同場看 id。
     fn apply_shake(&mut self, report: ShakeReport) {
+        if report.id == 0 || shake_expired(self.now_ms(), report.id) {
+            return;
+        }
         let prev = self
             .shake
             .as_ref()
             .map(|current| (current.id, current.serial));
         let newer = prev.is_none_or(|(id, serial)| {
-            report.id > id || (report.id == id && report.serial >= serial)
+            report.id > id || (report.id == id && report.serial > serial)
         });
         if !newer {
             return;
         }
-        let fresh = prev.is_none_or(|(id, serial)| report.id > id || report.serial > serial);
         let first_of_id = prev.is_none_or(|(id, _)| report.id != id);
         self.shake = Some(report);
+        // 每次新報數都重新起算 7.5 秒的地圖覆蓋（TREM-Lite 每次收到速報都重設計時器）。
+        self.shake_shown_ms = clock::now_millis();
         self.revision += 1;
-        if fresh {
-            // TREM-Lite IntensityRelease 與 IntensityUpdate 都播 INTENSITY。
-            self.play_clip(Clip::Intensity);
-            self.focus_event_key.clear();
-        }
+        // TREM-Lite IntensityRelease 與 IntensityUpdate 都播 INTENSITY。
+        self.play_clip(Clip::Intensity);
+        self.focus_event_key.clear();
         if first_of_id && self.replay.is_none() && self.config.behavior.focus_window_when_shake {
             self.bring_window_forward(true);
+        }
+    }
+
+    /// 震度速報的地圖覆蓋是否仍在有效期內（收到後 7.5 秒）；之後卡片保留，
+    /// 但地圖回到閒置模式（例如顯示地震報告），不要一直擋著。
+    fn shake_overlay_active(&self) -> bool {
+        self.shake.is_some() && shake_overlay_live(clock::now_millis(), self.shake_shown_ms)
+    }
+
+    /// 清掉超過保留時間（600 秒）的震度速報（TREM-Lite `EXPIRY_TIME`）。
+    fn expire_shake(&mut self, now: u64) {
+        if self
+            .shake
+            .as_ref()
+            .is_some_and(|shake| shake_expired(now, shake.id))
+        {
+            self.shake = None;
+            self.shake_focusing = false;
+            self.focus_event_key.clear();
+            self.revision += 1;
         }
     }
 
@@ -944,6 +1002,8 @@ impl TremGo {
         self.rts_audio = RtsAudio::default();
         self.clf_probs = None;
         self.shake = None;
+        self.shake_shown_ms = 0;
+        self.shake_focusing = false;
         self.connection = Connection::Connecting;
         self.last_rts_alert_ms = 0;
         self.rts_was_alert = false;
@@ -1176,7 +1236,7 @@ impl TremGo {
 
     /// 目前佔據地圖的報告清單列（TREM-Lite `showReportPoint` 的顯示條件）。
     fn idle_report_item(&self) -> Option<&ReportListItem> {
-        if self.replay.is_some() || !self.board.active().is_empty() || self.shake.is_some() {
+        if self.replay.is_some() || !self.board.active().is_empty() || self.shake_overlay_active() {
             return None;
         }
         if self.now_ms().saturating_sub(self.last_rts_alert_ms) < RTS_REPORT_HOLD_MS {
@@ -1412,7 +1472,7 @@ impl TremGo {
         let count = self.map.towns.districts.len();
         let Some(eew) = self.board.current(self.now_ms()) else {
             let mut colors = vec![theme::SURFACE_VARIANT; count];
-            if self.shake.is_some() {
+            if self.shake_overlay_active() {
                 for (index, district) in self.map.towns.districts.iter().enumerate() {
                     let Some(code) = district.code else {
                         continue;
@@ -4201,7 +4261,9 @@ impl eframe::App for TremGo {
         self.update_ui_scale(ui.ctx());
         set_ui_animations(self.config.behavior.animations);
         self.pump();
-        let signals = self.board.expire(self.now_ms());
+        let now = self.now_ms();
+        self.expire_shake(now);
+        let signals = self.board.expire(now);
         self.handle_signals(signals);
         self.handle_screenshot(ui.ctx());
 
@@ -6058,6 +6120,32 @@ fn right_column_slots(
     (top_max_h, bar_top, station_top, body_top, body_bottom)
 }
 
+/// 震度速報是否已超過保留時間（TREM-Lite `EXPIRY_TIME` 600 秒）。
+fn shake_expired(now_ms: u64, shake_id: u64) -> bool {
+    now_ms.saturating_sub(shake_id) > SHAKE_EXPIRY_MS
+}
+
+/// 震度速報的地圖覆蓋是否仍在有效期內（收到後 7.5 秒）。
+fn shake_overlay_live(real_now_ms: u64, shown_ms: u64) -> bool {
+    real_now_ms.saturating_sub(shown_ms) < SHAKE_OVERLAY_MS
+}
+
+/// 合併伺服器報告清單與既有清單：保留比清單最新一筆還新、且不在清單裡的暫存列
+/// （`eq.report.v1` 即時推送、尚未入庫的報告）。
+fn merge_report_rows(
+    mut list: Vec<ReportListItem>,
+    existing: &[ReportListItem],
+) -> Vec<ReportListItem> {
+    let newest = list.iter().map(|item| item.time).max().unwrap_or(0);
+    for row in existing {
+        if row.time > newest && !list.iter().any(|item| item.id == row.id) {
+            list.push(row.clone());
+        }
+    }
+    list.sort_by_key(|item| std::cmp::Reverse(item.time));
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6133,6 +6221,45 @@ mod tests {
             0
         };
         (rows, body_bottom - body_top)
+    }
+
+    #[test]
+    fn shake_expiry_and_overlay_windows() {
+        // 7.5 秒覆蓋：7.499 秒仍在覆蓋中，滿 7.5 秒交還地圖。
+        assert!(shake_overlay_live(1_007_499, 1_000_000));
+        assert!(!shake_overlay_live(1_007_500, 1_000_000));
+        // 600 秒保留：600 秒整還在，超過才清掉。
+        assert!(!shake_expired(1_600_000, 1_000_000));
+        assert!(shake_expired(1_600_001, 1_000_000));
+        // 本機時間早於速報 id（時鐘偏差）時不能誤判成過期。
+        assert!(!shake_expired(999_000, 1_000_000));
+    }
+
+    #[test]
+    fn merge_reports_keeps_newer_stream_report() {
+        let row = |id: &str, time: u64| ReportListItem {
+            id: id.to_string(),
+            lat: 23.7,
+            lon: 121.4,
+            depth: 10.0,
+            loc: "花蓮縣".to_string(),
+            mag: 3.5,
+            time,
+            int: Some(3),
+            trem: Some(0),
+            md5: None,
+        };
+        // 伺服器清單只有舊報告；串流剛推送、尚未入庫的新報告要保留並排在最前。
+        let existing = vec![row("new", 2_000), row("old", 1_000)];
+        let merged = merge_report_rows(vec![row("old", 1_000)], &existing);
+        let ids: Vec<&str> = merged.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "old"]);
+
+        // 伺服器清單已包含新報告時以伺服器版本為準，不重複。
+        let server = vec![row("new", 2_000), row("old", 1_000)];
+        let merged = merge_report_rows(server, &existing);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "new");
     }
 
     #[test]
