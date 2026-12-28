@@ -39,6 +39,8 @@ pub const TOWN_OUTLINE: Color32 = Color32::from_rgb(0x86, 0x91, 0xa4);
 
 /// 警報紅 —— EEW 卡片外框與波前圓。
 pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
+/// 危險與失敗提示 —— 比純紅亮，在灰底上才看得清（設定頁的還原按鈕、更新失敗訊息）。
+pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 /// 測站平常的藍點。
 pub const STATION: Color32 = Color32::from_rgb(0x00, 0x2b, 0xff);
 /// 沒在運作的測站。
@@ -188,11 +190,14 @@ pub fn bold(size: f32) -> FontId {
 pub fn visuals() -> Visuals {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BACKGROUND;
-    visuals.window_fill = SURFACE_VARIANT;
+    // 工具提示與彈出選單是比卡片再亮一階的實心灰（與 `town_tooltip` 一致）。
+    visuals.window_fill = SURFACE;
     visuals.extreme_bg_color = BACKGROUND;
     visuals.faint_bg_color = BACKGROUND_VARIANT;
     visuals.override_text_color = Some(TEXT);
     visuals.window_stroke = Stroke::NONE;
+    visuals.window_shadow = egui::epaint::Shadow::NONE;
+    visuals.popup_shadow = egui::epaint::Shadow::NONE;
     visuals.window_corner_radius = RADIUS_CARD;
     visuals.selection.bg_fill = STATION.linear_multiply(0.6);
     visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x8f, 0xd3, 0xff));

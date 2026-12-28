@@ -69,17 +69,8 @@ const SHAKE_OVERLAY_MS: u64 = 7_500;
 /// 震度速報的保留毫秒數（TREM-Lite `EXPIRY_TIME` 600000 ms）。
 const SHAKE_EXPIRY_MS: u64 = 600_000;
 
-// 設定視窗色票（對齊 TREM-Lite `globals.css` 的設定區段）。
-const SET_BG: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x1f);
-const SET_SIDEBAR: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
-const SET_CARD: Color32 = Color32::from_rgb(0x26, 0x26, 0x2a);
-const SET_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
-const SET_MUTED: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
-const SET_HINT: Color32 = Color32::from_rgb(0x8b, 0x8b, 0x94);
-const SET_ACCENT: Color32 = Color32::from_rgb(0xbe, 0xff, 0x0c);
-const SET_DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
-const SET_SWITCH_ON: Color32 = Color32::from_rgb(0x34, 0xc7, 0x59);
-const SET_SWITCH_OFF: Color32 = Color32::from_rgb(0x3f, 0x3f, 0x46);
+// 設定視窗沿用主畫面的平面灰階色票（`theme`）：左側選單 `BACKGROUND`、內容底色 `PANEL`、
+// 分組卡片 `CARD`、下拉欄位與級聯清單 `BACKGROUND`、彈出選單與工具提示 `SURFACE`。
 
 /// 介面動畫開關（設定 → 一般 → 介面動畫）；關閉時所有過渡直接跳到終值。
 static UI_ANIMATIONS: AtomicBool = AtomicBool::new(true);
@@ -2825,7 +2816,8 @@ impl TremGo {
         );
     }
 
-    /// 設定視窗 —— 獨立原生視窗，左側選單（TREM-Lite 風格）。
+    /// 設定視窗 —— 獨立原生視窗，左側選單；配色沿用主畫面的平面灰階
+    /// （側欄 `BACKGROUND`、內容底色 `PANEL`、分組卡片 `CARD`，無玻璃半透明與描邊）。
     fn show_settings(&mut self, ctx: &egui::Context) {
         if !self.settings.open {
             return;
@@ -2857,7 +2849,7 @@ impl TremGo {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(SET_BG)
+                        .fill(theme::PANEL)
                         .inner_margin(egui::Margin::ZERO),
                 )
                 .show(ui, |ui| {
@@ -2878,7 +2870,7 @@ impl TremGo {
         let sidebar = Rect::from_min_size(full.min, Vec2::new(196.0, full.height()));
         let main = Rect::from_min_max(pos2(full.min.x + 196.0, full.min.y), full.max);
         ui.painter()
-            .rect_filled(sidebar, CornerRadius::ZERO, SET_SIDEBAR);
+            .rect_filled(sidebar, CornerRadius::ZERO, theme::BACKGROUND);
 
         // 左側：品牌與分頁。
         let mut side = ui.new_child(
@@ -2890,7 +2882,7 @@ impl TremGo {
         side.label(
             RichText::new("TREM-Go")
                 .font(theme::bold(17.0))
-                .color(SET_TEXT),
+                .color(theme::TEXT),
         );
         side.add_space(18.0);
         for tab in SettingsTab::ALL {
@@ -2920,7 +2912,7 @@ impl TremGo {
             Align2::LEFT_CENTER,
             self.settings.tab.label(),
             theme::bold(22.0),
-            SET_TEXT,
+            theme::TEXT,
         );
 
         let content_rect = Rect::from_min_max(pos2(main.min.x, main.min.y + header_h), main.max);
@@ -2972,14 +2964,14 @@ impl TremGo {
                     .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
                     .show(&vctx, |ui| {
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(0x2c, 0x2c, 0x31))
-                            .corner_radius(CornerRadius::same(10))
+                            .fill(theme::SURFACE)
+                            .corner_radius(theme::RADIUS_INNER)
                             .inner_margin(egui::Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(message.as_str())
                                         .font(theme::body(13.0))
-                                        .color(SET_TEXT),
+                                        .color(theme::TEXT),
                                 );
                             });
                     });
@@ -3132,7 +3124,7 @@ impl TremGo {
                     Align2::CENTER_CENTER,
                     format!("{:.0}%", (next_scale * 100.0).round()),
                     theme::body(14.0),
-                    SET_TEXT,
+                    theme::TEXT,
                 );
                 if setting_button_enabled(ui, "-", false, scale > UI_SCALE_MIN + 0.01)
                     .on_hover_text("縮小字體（Ctrl + 減號）")
@@ -3180,7 +3172,7 @@ impl TremGo {
                     ui.label(
                         RichText::new("測站清單載入中…")
                             .font(theme::body(13.0))
-                            .color(SET_HINT),
+                            .color(theme::FAINT),
                     );
                 }
             });
@@ -3507,14 +3499,14 @@ impl TremGo {
         let (status, _, can_download, can_restart) = match &state {
             UpdateState::Idle => (
                 "按「檢查更新」看看有沒有新版本。".to_string(),
-                SET_MUTED,
+                theme::MUTED,
                 false,
                 false,
             ),
-            UpdateState::Checking => ("正在檢查更新…".to_string(), SET_MUTED, false, false),
+            UpdateState::Checking => ("正在檢查更新…".to_string(), theme::MUTED, false, false),
             UpdateState::UpToDate { current } => (
                 format!("已經是最新版了（{current}）"),
-                SET_TEXT,
+                theme::TEXT,
                 false,
                 false,
             ),
@@ -3528,19 +3520,22 @@ impl TremGo {
                 } else {
                     format!("已選擇版本 {selected}（最新為 {latest}），要下載嗎？")
                 };
-                (status, SET_TEXT, true, false)
+                (status, theme::TEXT, true, false)
             }
-            UpdateState::Downloading { version } => {
-                (format!("正在下載更新 {version}…"), SET_MUTED, false, false)
-            }
+            UpdateState::Downloading { version } => (
+                format!("正在下載更新 {version}…"),
+                theme::MUTED,
+                false,
+                false,
+            ),
             UpdateState::Staged { version } => (
                 format!("更新 {version} 已下載完成，重新啟動即可套用。"),
-                SET_TEXT,
+                theme::TEXT,
                 false,
                 true,
             ),
             UpdateState::Failed { what, reason } => {
-                (format!("{what}失敗：{reason}"), SET_DANGER, false, false)
+                (format!("{what}失敗：{reason}"), theme::DANGER, false, false)
             }
         };
 
@@ -3557,7 +3552,7 @@ impl TremGo {
                 ui.label(
                     RichText::new(format!("v{current}"))
                         .font(theme::body(13.5))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
             let version_options = match &state {
@@ -3657,12 +3652,12 @@ impl TremGo {
                 ui.label(
                     RichText::new("TREM-Go")
                         .font(theme::bold(20.0))
-                        .color(SET_TEXT),
+                        .color(theme::TEXT),
                 );
                 ui.label(
                     RichText::new("以 Rust 重寫的臺灣即時地震監測桌面軟體")
                         .font(theme::body(12.5))
-                        .color(SET_HINT),
+                        .color(theme::FAINT),
                 );
             });
         });
@@ -3678,14 +3673,14 @@ impl TremGo {
                 ui.label(
                     RichText::new(format!("v{version}"))
                         .font(theme::body(13.5))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
             settings_row_split(ui, true, "系統", None, |ui| {
                 ui.label(
                     RichText::new(platform.as_str())
                         .font(theme::body(13.0))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
             settings_row_split(
@@ -3699,7 +3694,7 @@ impl TremGo {
                     let galley = ui.painter().layout_no_wrap(
                         label.to_string(),
                         theme::body(13.0),
-                        SET_MUTED,
+                        theme::MUTED,
                     );
                     let (rect, _) = ui.allocate_exact_size(
                         Vec2::new(galley.size().x + 20.0, 24.0),
@@ -3710,7 +3705,7 @@ impl TremGo {
                     painter.galley(
                         pos2(rect.min.x + 18.0, rect.center().y - galley.size().y / 2.0),
                         galley,
-                        SET_MUTED,
+                        theme::MUTED,
                     );
                 },
             );
@@ -3721,14 +3716,14 @@ impl TremGo {
                 ui.label(
                     RichText::new("交通部中央氣象署")
                         .font(theme::body(13.0))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
             settings_row_split(ui, true, "即時測站、震度速報", None, |ui| {
                 ui.label(
                     RichText::new("ExpTech Studio（TREM 測站網）")
                         .font(theme::body(13.0))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
         });
@@ -3743,7 +3738,7 @@ impl TremGo {
                 ui.label(
                     RichText::new("AGPL-3.0-only")
                         .font(theme::body(13.0))
-                        .color(SET_MUTED),
+                        .color(theme::MUTED),
                 );
             });
         });
@@ -3862,7 +3857,7 @@ impl TremGo {
         painter.hline(
             panel.x_range(),
             panel.min.y,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)),
+            Stroke::new(1.0, theme::fade(theme::TEXT, 0.08)),
         );
         let crumb = match (&self.settings.picker_city, self.settings.picker_town) {
             (Some(city), Some(code)) => {
@@ -3882,7 +3877,7 @@ impl TremGo {
             Align2::LEFT_CENTER,
             crumb,
             theme::body(12.5),
-            SET_MUTED,
+            theme::MUTED,
         );
 
         let close_rect = Rect::from_center_size(
@@ -3898,8 +3893,8 @@ impl TremGo {
             theme::ANIM_HOVER,
         );
         let close_bg = theme::mix(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
+            theme::SURFACE,
+            theme::SURFACE.linear_multiply(1.25),
             close_hover,
         );
         painter.rect_filled(close_rect, CornerRadius::same(6), close_bg);
@@ -3908,7 +3903,7 @@ impl TremGo {
             Align2::CENTER_CENTER,
             "收起",
             theme::body(12.0),
-            SET_TEXT,
+            theme::TEXT,
         );
         let close_clicked = close_resp.clicked();
         let _ = close_resp
@@ -5093,18 +5088,10 @@ fn settings_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
         selected,
         theme::ANIM_TOGGLE,
     );
-    let fill = theme::mix(
-        theme::mix(
-            Color32::TRANSPARENT,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d),
-            hover,
-        ),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x17),
-        active,
-    );
-    if fill.a() > 0 {
-        painter.rect_filled(rect, CornerRadius::same(8), fill);
-    }
+    // 選取中的分頁是比側欄亮一階的實心灰（與內容底色同階）；懸停時淡淡浮起。
+    let hover_fill = theme::mix(theme::BACKGROUND, theme::PANEL, 0.5 * hover);
+    let fill = theme::mix(hover_fill, theme::PANEL, active);
+    painter.rect_filled(rect, theme::RADIUS_ITEM, fill);
     let font = if selected {
         theme::bold(14.0)
     } else {
@@ -5116,7 +5103,7 @@ fn settings_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
         Align2::LEFT_CENTER,
         shown,
         font,
-        theme::mix(SET_MUTED, SET_TEXT, active),
+        theme::mix(theme::MUTED, theme::TEXT, active),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -5129,17 +5116,13 @@ fn settings_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
         ui.label(
             RichText::new(title)
                 .font(theme::bold(13.0))
-                .color(SET_MUTED),
+                .color(theme::MUTED),
         );
     });
     ui.add_space(8.0);
     egui::Frame::new()
-        .fill(SET_CARD)
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x12),
-        ))
-        .corner_radius(CornerRadius::same(12))
+        .fill(theme::CARD)
+        .corner_radius(theme::RADIUS_CARD)
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5163,7 +5146,7 @@ fn settings_row(ui: &mut Ui, divider: bool, add: impl FnOnce(&mut Ui)) {
         ui.painter().hline(
             rect.x_range(),
             rect.max.y,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)),
+            Stroke::new(1.0, theme::fade(theme::TEXT, 0.08)),
         );
     }
 }
@@ -5184,13 +5167,14 @@ fn settings_row_split(
         let label_font = theme::bold(14.0);
         let hint_font = theme::body(12.5);
         let painter = ui.painter().clone();
-        let label_galley = painter.layout_no_wrap(label.to_string(), label_font.clone(), SET_TEXT);
+        let label_galley =
+            painter.layout_no_wrap(label.to_string(), label_font.clone(), theme::TEXT);
         let label_h = label_galley.size().y.max(18.0);
         let hint_lines: Vec<String> = hint
             .map(|text| wrap_to_width(&painter, text, &hint_font, text_w, 3))
             .unwrap_or_default();
         let hint_line_h = painter
-            .layout_no_wrap("中".to_string(), hint_font.clone(), SET_HINT)
+            .layout_no_wrap("中".to_string(), hint_font.clone(), theme::FAINT)
             .size()
             .y
             .max(16.0);
@@ -5223,7 +5207,7 @@ fn settings_row_split(
             Align2::LEFT_CENTER,
             label_shown,
             label_font,
-            SET_TEXT,
+            theme::TEXT,
         );
         for (index, line) in hint_lines.iter().enumerate() {
             let y = top_y + label_h + 3.0 + (index as f32 + 0.5) * hint_line_h;
@@ -5232,7 +5216,7 @@ fn settings_row_split(
                 Align2::LEFT_CENTER,
                 line.as_str(),
                 hint_font.clone(),
-                SET_HINT,
+                theme::FAINT,
             );
         }
     });
@@ -5252,7 +5236,7 @@ fn wrap_to_width(
         let mut candidate = current.clone();
         candidate.push(ch);
         let w = painter
-            .layout_no_wrap(candidate.clone(), font.clone(), SET_HINT)
+            .layout_no_wrap(candidate.clone(), font.clone(), theme::FAINT)
             .size()
             .x;
         if w > max_width && !current.is_empty() {
@@ -5274,7 +5258,7 @@ fn wrap_to_width(
     lines
 }
 
-/// 綠色開關（42×24）—— 對應 TREM-Lite `.settings-switch`，撥桿與底色平滑滑動。
+/// 開關（42×24）—— 關閉是比卡片亮一階的實心灰、開啟是波前藍，撥桿與底色平滑滑動。
 /// `salt` 是穩定的動畫識別（用設定鍵名），列增減時不會把別顆開關的動畫帶過來。
 fn setting_switch(ui: &mut Ui, salt: &str, value: &mut bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
@@ -5297,38 +5281,20 @@ fn setting_switch(ui: &mut Ui, salt: &str, value: &mut bool) -> bool {
         theme::ANIM_HOVER,
     );
     let painter = ui.painter();
-    let track = theme::mix(SET_SWITCH_OFF, SET_SWITCH_ON, knob);
+    let off = theme::mix(theme::SURFACE, theme::TEXT, 0.10 * hover);
+    let track = theme::mix(off, theme::WAVE_P, knob);
     painter.rect_filled(rect, CornerRadius::same(12), track);
     let knob_x = rect.min.x + 3.0 + knob * (rect.width() - 6.0 - 18.0);
-    painter.circle_filled(pos2(knob_x + 9.0, rect.center().y), 9.0, Color32::WHITE);
-    if hover > 0.01 {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0, theme::fade(Color32::WHITE, 0.13 * hover)),
-            egui::StrokeKind::Inside,
-        );
-    }
+    painter.circle_filled(pos2(knob_x + 9.0, rect.center().y), 9.0, theme::TEXT);
     let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     changed
 }
 
 /// 設定頁的按鈕（可停用、可為危險樣式）；自繪以支援平滑的懸停與按下回饋。
+///
+/// 實心灰底、無描邊：與主畫面的動作按鈕同一套混色（懸停變亮、按下變暗）。
 fn setting_button_enabled(ui: &mut Ui, text: &str, danger: bool, enabled: bool) -> Response {
-    let text_color = if danger { SET_DANGER } else { SET_TEXT };
-    let stroke_idle = if danger {
-        Color32::from_rgba_unmultiplied(0xff, 0x6b, 0x6b, 0x55)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f)
-    };
-    let stroke_hover = if danger {
-        Color32::from_rgba_unmultiplied(0xff, 0x6b, 0x6b, 0x99)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3d)
-    };
-    let fill_idle = Color32::from_rgba_unmultiplied(255, 255, 255, 0x0f);
-    let fill_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c);
-    let fill_press = Color32::from_rgba_unmultiplied(255, 255, 255, 0x2a);
+    let text_color = if danger { theme::DANGER } else { theme::TEXT };
 
     // 與原本 egui::Button 相同的尺寸：文字加左右各 8px 內距、最小高度 30px。
     let galley = ui
@@ -5351,15 +5317,9 @@ fn setting_button_enabled(ui: &mut Ui, text: &str, danger: bool, enabled: bool) 
     if !enabled {
         painter.multiply_opacity(ui.visuals().disabled_alpha());
     }
-    let fill = theme::mix(fill_idle, fill_hover, hover);
-    let fill = theme::mix(fill, fill_press, press);
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, theme::mix(stroke_idle, stroke_hover, hover)),
-        egui::StrokeKind::Inside,
-    );
+    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
+    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(0.75), press);
+    painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
     painter.galley(rect.center() - galley.size() / 2.0, galley, text_color);
     if enabled && response.hovered() {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5373,12 +5333,12 @@ fn setting_button(ui: &mut Ui, text: &str, danger: bool) -> Response {
     setting_button_enabled(ui, text, danger, true)
 }
 
-/// 設定頁的文字連結按鈕（強調色）。
+/// 設定頁的文字連結按鈕（波前藍，與主畫面的選取框同色系）。
 fn setting_link_button(ui: &mut Ui, text: &str) -> Response {
     let font = theme::bold(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font, SET_ACCENT);
+        .layout_no_wrap(text.to_string(), font, theme::WAVE_P);
     let size = galley.size() + Vec2::new(8.0, 6.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hover = anim_bool(
@@ -5387,7 +5347,7 @@ fn setting_link_button(ui: &mut Ui, text: &str) -> Response {
         response.hovered(),
         theme::ANIM_HOVER,
     );
-    let color = theme::mix(SET_ACCENT, Color32::from_rgb(0xd6, 0xff, 0x6a), hover);
+    let color = theme::mix(theme::WAVE_P, theme::TEXT, 0.35 * hover);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), theme::bold(13.0), color);
@@ -5460,20 +5420,10 @@ fn setting_dropdown<T: Clone + PartialEq>(
         response.hovered(),
         theme::ANIM_HOVER,
     );
-    let fill = theme::mix(SET_BG, Color32::from_rgb(0x26, 0x26, 0x2a), open_t);
-    let stroke_color = theme::mix(
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a),
-        hover.max(open_t),
-    );
+    // 欄位是凹進卡片裡的深灰（`BACKGROUND`），懸停／展開時亮一階（`PANEL`），無描邊。
+    let fill = theme::mix(theme::BACKGROUND, theme::PANEL, hover.max(open_t));
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke_color),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
     let font = theme::body(13.5);
     let label = options
         .iter()
@@ -5486,7 +5436,7 @@ fn setting_dropdown<T: Clone + PartialEq>(
         Align2::LEFT_CENTER,
         shown,
         font,
-        SET_TEXT,
+        theme::TEXT,
     );
     // 收合時箭頭向下（FRAC_PI_2）、展開時向上（-FRAC_PI_2），切換時平滑旋轉。
     paint_chevron_angle(
@@ -5494,17 +5444,13 @@ fn setting_dropdown<T: Clone + PartialEq>(
         pos2(rect.max.x - 16.0, rect.center().y),
         9.0,
         std::f32::consts::FRAC_PI_2 * (1.0 - open_t * 2.0),
-        SET_MUTED,
+        theme::MUTED,
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let frame = egui::Frame::popup(ui.style())
-        .fill(Color32::from_rgb(0x24, 0x24, 0x27))
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x22),
-        ))
-        .corner_radius(CornerRadius::same(8))
+        .fill(theme::SURFACE)
+        .corner_radius(theme::RADIUS_CONTROL)
         .inner_margin(egui::Margin::symmetric(4, 6));
     egui::Popup::menu(&response)
         .id(popup_id)
@@ -5525,11 +5471,11 @@ fn setting_dropdown<T: Clone + PartialEq>(
                     theme::ANIM_HOVER,
                 );
                 let bg = if selected {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c)
+                    theme::fade(theme::TEXT, 0.11)
                 } else {
                     theme::mix(
                         Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e),
+                        theme::fade(theme::TEXT, 0.055),
                         row_hover,
                     )
                 };
@@ -5549,7 +5495,7 @@ fn setting_dropdown<T: Clone + PartialEq>(
                     } else {
                         theme::body(13.5)
                     },
-                    SET_TEXT,
+                    theme::TEXT,
                 );
                 if resp.clicked() {
                     if *value != *option {
@@ -5564,11 +5510,11 @@ fn setting_dropdown<T: Clone + PartialEq>(
     changed
 }
 
-/// 我的測站的級聯選單按鈕（外觀像下拉欄位）。
+/// 我的測站的級聯選單按鈕（外觀像下拉欄位：凹進卡片的深灰，無描邊）。
 fn station_field_button(ui: &mut Ui, text: &str, open: bool) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), theme::body(13.5), SET_TEXT);
+        .layout_no_wrap(text.to_string(), theme::body(13.5), theme::TEXT);
     let width = (galley.size().x + 54.0).clamp(200.0, 320.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
     let open_t = anim_bool(ui.ctx(), response.id.with("open"), open, theme::ANIM_TOGGLE);
@@ -5578,39 +5524,28 @@ fn station_field_button(ui: &mut Ui, text: &str, open: bool) -> Response {
         response.hovered(),
         theme::ANIM_HOVER,
     );
-    let fill = theme::mix(SET_BG, Color32::from_rgb(0x26, 0x26, 0x2a), open_t);
-    let stroke_color = theme::mix(
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1f),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x3a),
-        hover.max(open_t),
-    );
+    let fill = theme::mix(theme::BACKGROUND, theme::PANEL, hover.max(open_t));
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke_color),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
     let shown = truncate_to_width(painter, text, &theme::body(13.5), (width - 42.0).max(20.0));
     painter.text(
         pos2(rect.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         shown,
         theme::body(13.5),
-        SET_TEXT,
+        theme::TEXT,
     );
     paint_chevron_angle(
         painter,
         pos2(rect.max.x - 16.0, rect.center().y),
         9.0,
         std::f32::consts::FRAC_PI_2 * (1.0 - open_t * 2.0),
-        SET_MUTED,
+        theme::MUTED,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 級聯選單的一欄：固定外框 + 標題 + 明顯捲軸，全部限制在 `rect` 內。
+/// 級聯選單的一欄：凹進卡片的深灰底 + 標題 + 明顯捲軸，全部限制在 `rect` 內。
 fn picker_list_column(
     ui: &mut Ui,
     id: &'static str,
@@ -5619,24 +5554,18 @@ fn picker_list_column(
     add: impl FnOnce(&mut Ui),
 ) {
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), SET_BG);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x1a)),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, theme::RADIUS_INNER, theme::BACKGROUND);
     painter.text(
         pos2(rect.min.x + 12.0, rect.min.y + 15.0),
         Align2::LEFT_CENTER,
         title,
         theme::bold(12.0),
-        SET_MUTED,
+        theme::MUTED,
     );
     painter.hline(
         (rect.min.x + 1.0)..=(rect.max.x - 1.0),
         rect.min.y + 30.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 0x0d)),
+        Stroke::new(1.0, theme::fade(theme::TEXT, 0.08)),
     );
 
     let list_rect = Rect::from_min_max(
@@ -5675,11 +5604,16 @@ fn picker_hint(ui: &mut Ui, text: &str) {
     let hint_w = (ui.available_width() - 12.0).max(40.0);
     ui.add_sized(
         Vec2::new(hint_w, 40.0),
-        egui::Label::new(RichText::new(text).font(theme::body(12.0)).color(SET_HINT)).wrap(),
+        egui::Label::new(
+            RichText::new(text)
+                .font(theme::body(12.0))
+                .color(theme::FAINT),
+        )
+        .wrap(),
     );
 }
 
-/// 級聯選單的一列：`open` 為目前瀏覽路徑（淡色底＋粗體），`current` 為已選定值（右側綠點標記）。
+/// 級聯選單的一列：`open` 為目前瀏覽路徑（淡色底＋粗體），`current` 為已選定值（右側藍點標記）。
 fn picker_item(
     ui: &mut Ui,
     text: &str,
@@ -5707,12 +5641,8 @@ fn picker_item(
         pos2(rect.max.x - 2.0, rect.max.y - 1.0),
     );
     let bg_fill = theme::mix(
-        theme::mix(
-            Color32::TRANSPARENT,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 0x0e),
-            hover,
-        ),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 0x1c),
+        theme::mix(Color32::TRANSPARENT, theme::fade(theme::TEXT, 0.055), hover),
+        theme::fade(theme::TEXT, 0.11),
         open_t,
     );
     if bg_fill.a() > 0 {
@@ -5725,13 +5655,13 @@ fn picker_item(
     };
     let mut right = bg.max.x - 8.0;
     if current {
-        painter.circle_filled(pos2(right - 3.0, rect.center().y), 3.0, SET_ACCENT);
+        painter.circle_filled(pos2(right - 3.0, rect.center().y), 3.0, theme::WAVE_P);
         right -= 12.0;
     }
     if let Some(trailing) = trailing {
         let trailing_font = theme::body(11.0);
         let tw = painter
-            .layout_no_wrap(trailing.to_string(), trailing_font.clone(), SET_HINT)
+            .layout_no_wrap(trailing.to_string(), trailing_font.clone(), theme::FAINT)
             .size()
             .x;
         painter.text(
@@ -5739,7 +5669,7 @@ fn picker_item(
             Align2::RIGHT_CENTER,
             trailing,
             trailing_font,
-            SET_HINT,
+            theme::FAINT,
         );
         right -= tw + 6.0;
     }
@@ -5749,7 +5679,7 @@ fn picker_item(
         Align2::LEFT_CENTER,
         shown,
         font,
-        SET_TEXT,
+        theme::TEXT,
     );
     let clicked = response.clicked();
     let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
