@@ -4111,7 +4111,8 @@ impl TremGo {
 
     /// 左下角的時間面板 —— 重播時顯示重播時鐘（黃色），回到即時就恢復白字。
     ///
-    /// 固定寬度，避免數字每秒變動時面板跟著忽寬忽窄。
+    /// 寬度依完整日期時間（`YYYY/MM/DD HH:MM:SS`）量測，並以全 8 的範本取上限，
+    /// 避免數字每秒變動時面板忽寬忽窄，也不寫死寬度讓日期被裁掉。
     fn bottom_left(&self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::unique("bottom-left"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(EDGE, -EDGE))
@@ -4121,16 +4122,22 @@ impl TremGo {
                 } else {
                     (clock::now(), theme::TEXT)
                 };
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::hover());
+                let font = theme::bold(14.0);
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(text.clone(), font.clone(), theme::TEXT)
+                    .size()
+                    .x;
+                let template_w = ui
+                    .painter()
+                    .layout_no_wrap("8888/88/88 88:88:88".to_string(), font.clone(), theme::TEXT)
+                    .size()
+                    .x;
+                let width = text_w.max(template_w) + 20.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(rect, theme::RADIUS_CONTROL, theme::SURFACE_VARIANT);
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    text,
-                    theme::bold(14.0),
-                    color,
-                );
+                painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
             });
     }
 
