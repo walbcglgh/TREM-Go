@@ -4484,14 +4484,14 @@ impl TremGo {
                         let _ = ui
                             .interact(
                                 full_rect.intersect(clip),
-                                egui::Id::new("warning-notice-body"),
+                                egui::Id::unique("warning-notice-body"),
                                 Sense::hover(),
                             )
                             .on_hover_text(notice_text.as_str());
                         let close_resp = ui
                             .interact(
                                 banner_close_rect(full_rect),
-                                egui::Id::new("warning-notice-close"),
+                                egui::Id::unique("warning-notice-close"),
                                 Sense::click(),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -6881,7 +6881,7 @@ fn paint_banner(painter: &egui::Painter, rect: Rect, spec: &BannerSpec<'_>, clos
         BannerBody::Wrapped(text) => {
             let text_w = (inner.width() - 20.0).max(40.0);
             let mut job = egui::text::LayoutJob::simple(
-                text.replace('\n', " ").replace('\r', " "),
+                text.replace(['\n', '\r'], " "),
                 theme::body(14.0),
                 theme::TEXT,
                 text_w,
