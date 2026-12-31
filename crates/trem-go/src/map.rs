@@ -44,8 +44,13 @@ pub struct Polygon {
     pub vertices: Vec<Vec2>,
     /// 三角形索引，指向 `vertices`。
     pub triangles: Vec<[u32; 3]>,
-    /// 原始的環（第一個是外環，其餘是洞），畫邊界線用。
+    /// 原始的環（第一個是外環，其餘是洞），命中測試用。
     pub rings: Vec<Vec<Vec2>>,
+    /// 預先清理並選好最小轉角接縫的平面座標描邊折線（首尾同點，各長 n + 1）。
+    ///
+    /// 清理與接縫選擇都在平面座標做，跟視角無關，所以載入時算一次即可；
+    /// 畫的時候只需線性投影到螢幕座標再三角化，不必每次重新清點與掃接縫。
+    pub outlines: Vec<Vec<Vec2>>,
     /// 平面座標下的包圍盒。
     pub bounds: Rect,
 }
@@ -162,12 +167,14 @@ fn build_polygon(rings: &[Vec<[f64; 2]>]) -> Option<Polygon> {
     let mut all_rings = Vec::with_capacity(1 + holes.len());
     all_rings.push(outer);
     all_rings.extend(holes);
+    let outlines: Vec<Vec<Vec2>> = all_rings.iter().filter_map(|r| outline_ring(r)).collect();
 
     Some(Polygon {
         vertices: triangulation.vertices,
         triangles: triangulation.triangles,
         bounds: bounds_of(all_rings.iter().map(|ring| bounds_of_ring(ring))),
         rings: all_rings,
+        outlines,
     })
 }
 
@@ -210,12 +217,22 @@ pub struct MapStyle<'a> {
     pub hillshade_strength: f32,
 }
 
-/// 底圖快取的鍵 —— 視窗、畫面範圍或著色變了才重算。
+/// 底圖填色快取的鍵 —— 著色版本或視角變了才重算填色網格。
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct CacheKey {
+struct FillCacheKey {
     view: MapView,
     rect: Rect,
     revision: u64,
+    hide_counties: bool,
+    force_towns: bool,
+}
+
+/// 底圖描邊快取的鍵 —— 不含 `revision` 與 DPI 以外的填色參數：
+/// RTS 心跳、報告清單或震度填色更新都不會改變行政區邊界線的幾何。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StrokeCacheKey {
+    view: MapView,
+    rect: Rect,
     pixels_per_point: f32,
     hide_counties: bool,
     force_towns: bool,
@@ -229,7 +246,12 @@ pub struct Map {
     pub counties: Layer,
     /// 368 個鄉鎮。
     pub towns: Layer,
-    key: Option<CacheKey>,
+    fill_key: Option<FillCacheKey>,
+    stroke_key: Option<StrokeCacheKey>,
+    /// 周邊國家填色固定，預建一次避免每次重建填色都重新配置。
+    neighbor_colors: Vec<Color32>,
+    /// 上一次描邊實際使用的鄉鎮邊框色（EEW 白框增減時才重建描邊，平時零配置比對）。
+    stroke_town_colors: Option<Vec<Color32>>,
     fills: Vec<Shape>,
     strokes: Vec<Shape>,
     /// 延遲載入的地形暈渲貼圖；關閉設定時設回 `None` 以釋放顯示記憶體。
@@ -264,12 +286,16 @@ impl Map {
             neighbors.districts.extend(layer.districts);
         }
         neighbors.bounds = bounds_of(neighbors.districts.iter().map(|d| d.bounds));
+        let neighbor_colors = vec![theme::BACKGROUND_VARIANT; neighbors.districts.len()];
 
         Ok(Self {
             neighbors,
             counties,
             towns,
-            key: None,
+            fill_key: None,
+            stroke_key: None,
+            neighbor_colors,
+            stroke_town_colors: None,
             fills: Vec::new(),
             strokes: Vec::new(),
             hillshade_tex: None,
@@ -278,7 +304,8 @@ impl Map {
 
     /// 畫底圖。
     ///
-    /// `revision` 只要在著色改變時遞增即可，底圖會據此判斷要不要重算。
+    /// `revision` 只要在填色改變時遞增即可：只會重算填色網格，描邊網格會繼續沿用，
+    /// 除非視角、DPI、縣市層開關或鄉鎮邊框色也跟著改變。
     pub fn paint(
         &mut self,
         painter: &Painter,
@@ -287,18 +314,13 @@ impl Map {
         revision: u64,
         style: &MapStyle<'_>,
     ) {
-        let key = CacheKey {
+        self.update_cache(
             view,
             rect,
+            painter.ctx().pixels_per_point(),
             revision,
-            pixels_per_point: painter.ctx().pixels_per_point(),
-            hide_counties: style.hide_counties,
-            force_towns: style.force_towns,
-        };
-        if self.key != Some(key) {
-            self.rebuild_cache(key, style);
-            self.key = Some(key);
-        }
+            style,
+        );
         // 快取的 shape 全部已三角化成 `Shape::Mesh`（內部 `Arc<Mesh>`），
         // 每幀只是複製幾個 `Arc` 指標再交給 egui 合併頂點，不再逐環三角化邊界線。
         // 順序：填色 → 地形暈渲 → 邊界線，讓山脈陰影不會蓋掉縣界與鄉鎮界。
@@ -311,46 +333,107 @@ impl Map {
         painter.extend(self.strokes.iter().cloned());
     }
 
-    /// 視角、著色或 DPI 改變時重建底圖網格快取（填色與描邊各最多三個合併後的 `Arc<Mesh>`）。
-    fn rebuild_cache(&mut self, key: CacheKey, style: &MapStyle<'_>) {
+    /// 填色與描邊各自獨立判斷快取是否過期，避免只改填色時連帶重三角化兩萬多個邊界頂點。
+    fn update_cache(
+        &mut self,
+        view: MapView,
+        rect: Rect,
+        pixels_per_point: f32,
+        revision: u64,
+        style: &MapStyle<'_>,
+    ) {
+        let fill_key = FillCacheKey {
+            view,
+            rect,
+            revision,
+            hide_counties: style.hide_counties,
+            force_towns: style.force_towns,
+        };
+        if self.fill_key != Some(fill_key) {
+            self.rebuild_fills(fill_key, style);
+            self.fill_key = Some(fill_key);
+        }
+
+        let towns_visible = style.force_towns || view.zoom >= TOWN_ZOOM_THRESHOLD;
+        let active_town_strokes = if towns_visible {
+            style.town_strokes
+        } else {
+            None
+        };
+        let stroke_key = StrokeCacheKey {
+            view,
+            rect,
+            pixels_per_point,
+            hide_counties: style.hide_counties,
+            force_towns: style.force_towns,
+        };
+        if self.stroke_key != Some(stroke_key)
+            || self.stroke_town_colors.as_deref() != active_town_strokes
+        {
+            self.rebuild_strokes(stroke_key, active_town_strokes, style);
+            self.stroke_key = Some(stroke_key);
+            self.stroke_town_colors = active_town_strokes.map(<[Color32]>::to_vec);
+        }
+    }
+
+    /// 重建填色網格快取（純頂點投影與索引拼接，不做線條三角化，也不配置 `Tessellator`）。
+    fn rebuild_fills(&mut self, key: FillCacheKey, style: &MapStyle<'_>) {
         self.fills.clear();
-        self.strokes.clear();
-        let neighbor_colors = vec![theme::BACKGROUND_VARIANT; self.neighbors.districts.len()];
-        push_layer(
+        push_fills_layer(
             &self.neighbors,
             &mut self.fills,
-            &mut self.strokes,
             key.view,
             key.rect,
-            &neighbor_colors,
-            // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
-            Stroke::NONE,
-            None,
-            key.pixels_per_point,
+            &self.neighbor_colors,
         );
         if !style.hide_counties {
-            push_layer(
+            push_fills_layer(
                 &self.counties,
                 &mut self.fills,
-                &mut self.strokes,
                 key.view,
                 key.rect,
                 style.county_colors,
+            );
+        }
+        if style.force_towns || key.view.zoom >= TOWN_ZOOM_THRESHOLD {
+            push_fills_layer(
+                &self.towns,
+                &mut self.fills,
+                key.view,
+                key.rect,
+                style.town_colors,
+            );
+        }
+    }
+
+    /// 重建描邊網格快取（只在視角、DPI、層開關或鄉鎮邊框色改變時呼叫）。
+    fn rebuild_strokes(
+        &mut self,
+        key: StrokeCacheKey,
+        town_strokes: Option<&[Color32]>,
+        style: &MapStyle<'_>,
+    ) {
+        self.strokes.clear();
+        // 周邊國家只填色不描邊 —— 舊版也是這樣，而且省下四萬個點的線條。
+        if !style.hide_counties {
+            push_strokes_layer(
+                &self.counties,
+                &mut self.strokes,
+                key.view,
+                key.rect,
                 Stroke::new(1.0, theme::BORDER),
                 None,
                 key.pixels_per_point,
             );
         }
         if style.force_towns || key.view.zoom >= TOWN_ZOOM_THRESHOLD {
-            push_layer(
+            push_strokes_layer(
                 &self.towns,
-                &mut self.fills,
                 &mut self.strokes,
                 key.view,
                 key.rect,
-                style.town_colors,
                 Stroke::new(1.0, theme::BORDER_TOWN),
-                style.town_strokes,
+                town_strokes,
                 key.pixels_per_point,
             );
         }
@@ -494,13 +577,13 @@ fn clean_ring(ring: &[Vec2]) -> Vec<Vec2> {
     }
 }
 
-/// 把一個環轉成描邊用的開放折線（首尾同一個點）。
+/// 把一個環轉成描邊用的平面座標開放折線（首尾同一個點）。
 ///
 /// 不用 `PathShape::closed_line`：epaint 的封閉路徑對銳角用不截斷的 miter join，
 /// 遇到近 180° 折返的頂點（例如澎湖縣幾個細長小島）會把接角拉成無限長的尖刺。
 /// 開放路徑在銳角會把接角切掉，不會爆開；接縫放在轉角最小的頂點，
-/// 讓頭尾兩端的法線幾乎一致，看不出缺口。
-fn outline_points(ring: &[Vec2], view: MapView, rect: Rect) -> Option<Vec<Pos2>> {
+/// 讓頭尾兩端的法線幾乎一致，看不出缺口。平面投影是正比例的，縮放平移後接縫依然正確。
+fn outline_ring(ring: &[Vec2]) -> Option<Vec<Vec2>> {
     let cleaned = clean_ring(ring);
     let n = cleaned.len();
     if n < 3 {
@@ -521,45 +604,25 @@ fn outline_points(ring: &[Vec2], view: MapView, rect: Rect) -> Option<Vec<Pos2>>
             seam = i;
         }
     }
-    let mut points: Vec<Pos2> = (0..n)
-        .map(|k| view.to_screen(cleaned[(seam + k) % n], rect))
-        .collect();
+    let mut points: Vec<Vec2> = Vec::with_capacity(n + 1);
+    for k in 0..n {
+        points.push(cleaned[(seam + k) % n]);
+    }
     points.push(points[0]);
     Some(points)
 }
 
-/// 把一層在畫面範圍內的多邊形轉成螢幕座標，並預先三角化成填色、描邊各一個 `Mesh`。
-///
-/// 這裡用 `Tessellator` 一次把邊界折線變成三角形存進快取，之後每一幀都不用再跑
-/// 折線 miter／圓角三角化，也不會有幾百個小 `Shape` 需要逐一處理。
-#[allow(clippy::too_many_arguments)]
-fn push_layer(
+/// 把一層在畫面範圍內的多邊形填色轉成螢幕座標並拼成一個 `Mesh`。
+fn push_fills_layer(
     layer: &Layer,
     fills: &mut Vec<Shape>,
-    strokes: &mut Vec<Shape>,
     view: MapView,
     rect: Rect,
     colors: &[Color32],
-    stroke: Stroke,
-    stroke_colors: Option<&[Color32]>,
-    pixels_per_point: f32,
 ) {
     let mut fill_mesh = Mesh::default();
-    let mut stroke_mesh = Mesh::default();
-    let mut tessellator = Tessellator::new(
-        pixels_per_point,
-        TessellationOptions::default(),
-        [1, 1],
-        Vec::new(),
-    );
-
     for (index, district) in layer.districts.iter().enumerate() {
         let color = colors.get(index).copied().unwrap_or(theme::SURFACE_VARIANT);
-        // 每區不同的邊框色（EEW 時 CWA 公布的區域用白框）。
-        let district_stroke = match stroke_colors {
-            Some(list) => Stroke::new(1.0, list.get(index).copied().unwrap_or(theme::BORDER_TOWN)),
-            None => stroke,
-        };
         for polygon in &district.polygons {
             let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
             let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
@@ -576,24 +639,59 @@ fn push_layer(
             for triangle in &polygon.triangles {
                 fill_mesh.indices.extend(triangle.iter().map(|&i| base + i));
             }
+        }
+    }
+    if !fill_mesh.is_empty() {
+        fills.push(Shape::Mesh(Arc::new(fill_mesh)));
+    }
+}
 
-            if district_stroke.is_empty() {
+/// 把一層在畫面範圍內的多邊形描邊折線用 `Tessellator` 預先三角化成一個 `Mesh` 存進快取。
+///
+/// 之後每一幀都不用再跑折線 miter／圓角三角化，也不會有幾百個小 `Shape` 需要逐一處理。
+fn push_strokes_layer(
+    layer: &Layer,
+    strokes: &mut Vec<Shape>,
+    view: MapView,
+    rect: Rect,
+    stroke: Stroke,
+    stroke_colors: Option<&[Color32]>,
+    pixels_per_point: f32,
+) {
+    let mut stroke_mesh = Mesh::default();
+    let mut tessellator = Tessellator::new(
+        pixels_per_point,
+        TessellationOptions::default(),
+        [1, 1],
+        Vec::new(),
+    );
+
+    for (index, district) in layer.districts.iter().enumerate() {
+        // 每區不同的邊框色（EEW 時 CWA 公布的區域用白框）。
+        let district_stroke = match stroke_colors {
+            Some(list) => Stroke::new(1.0, list.get(index).copied().unwrap_or(theme::BORDER_TOWN)),
+            None => stroke,
+        };
+        if district_stroke.is_empty() {
+            continue;
+        }
+        for polygon in &district.polygons {
+            let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
+            let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
+            if !Rect::from_min_max(min, max).expand(4.0).intersects(rect) {
                 continue;
             }
-            for ring in &polygon.rings {
-                if let Some(points) = outline_points(ring, view, rect) {
-                    tessellator.tessellate_shape(
-                        Shape::Path(PathShape::line(points, district_stroke)),
-                        &mut stroke_mesh,
-                    );
-                }
+
+            for outline in &polygon.outlines {
+                let points: Vec<Pos2> = outline.iter().map(|&p| view.to_screen(p, rect)).collect();
+                tessellator.tessellate_shape(
+                    Shape::Path(PathShape::line(points, district_stroke)),
+                    &mut stroke_mesh,
+                );
             }
         }
     }
 
-    if !fill_mesh.is_empty() {
-        fills.push(Shape::Mesh(Arc::new(fill_mesh)));
-    }
     if !stroke_mesh.is_empty() {
         strokes.push(Shape::Mesh(Arc::new(stroke_mesh)));
     }
@@ -907,10 +1005,10 @@ mod tests {
                     let min = view.to_screen(polygon.bounds.min.to_vec2(), rect);
                     let max = view.to_screen(polygon.bounds.max.to_vec2(), rect);
                     let allowed = Rect::from_min_max(min, max).expand(4.0);
-                    for ring in &polygon.rings {
-                        let Some(points) = outline_points(ring, view, rect) else {
-                            continue;
-                        };
+                    for outline in &polygon.outlines {
+                        let points: Vec<Pos2> =
+                            outline.iter().map(|&p| view.to_screen(p, rect)).collect();
+                        assert_eq!(points.first(), points.last(), "描邊折線應首尾同點");
                         let mut mesh = Mesh::default();
                         tessellator.tessellate_shape(
                             Shape::Path(PathShape::line(points, Stroke::new(1.0, Color32::WHITE))),
@@ -938,14 +1036,6 @@ mod tests {
         let mut map = Map::load().expect("底圖載入");
         let view = MapView::taiwan();
         let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
-        let key = CacheKey {
-            view,
-            rect,
-            revision: 0,
-            pixels_per_point: 1.0,
-            hide_counties: false,
-            force_towns: true,
-        };
         let county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
         let town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
         let style = MapStyle {
@@ -956,7 +1046,7 @@ mod tests {
             force_towns: true,
             hillshade_strength: 0.0,
         };
-        map.rebuild_cache(key, &style);
+        map.update_cache(view, rect, 1.0, 0, &style);
 
         // 只剩少數合併好的網格，且全部是可直接畫的三角形 Mesh（無每幀重算的 Path）。
         let total = map.fills.len() + map.strokes.len();
@@ -975,6 +1065,89 @@ mod tests {
                 .any(|s| matches!(s, Shape::Mesh(m) if m.vertices.len() > 20_000)),
             "描邊應該已經三角化成大量頂點"
         );
+    }
+
+    /// 填色版本（revision）或鄉鎮填色改變時，描邊網格應原封不動沿用（不重三角化）；
+    /// 只有視角、縣市層開關或鄉鎮邊框色（EEW 白框）改變時才重建描邊。
+    #[test]
+    fn map_stroke_cache_survives_revision_bumps() {
+        fn assert_mesh_arc_eq(before: &[Shape], after: &[Shape], expect_same: bool, label: &str) {
+            assert_eq!(before.len(), after.len(), "{label}：網格數量應一致");
+            for (a, b) in before.iter().zip(after) {
+                match (a, b) {
+                    (Shape::Mesh(a), Shape::Mesh(b)) => assert_eq!(
+                        Arc::ptr_eq(a, b),
+                        expect_same,
+                        "{label}：Arc 是否共用與預期不符"
+                    ),
+                    _ => panic!("{label}：預期 Mesh shape"),
+                }
+            }
+        }
+
+        let mut map = Map::load().expect("底圖載入");
+        let view = MapView::taiwan();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
+        let mut town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
+        let mut town_strokes = vec![theme::TOWN_OUTLINE; map.towns.districts.len()];
+        let mut style = MapStyle {
+            county_colors: &county_colors,
+            town_colors: &town_colors,
+            town_strokes: None,
+            hide_counties: false,
+            force_towns: true,
+            hillshade_strength: 0.0,
+        };
+        map.update_cache(view, rect, 1.0, 0, &style);
+
+        // 只改 revision 與鄉鎮填色（例如 RTS 或震度色）：描邊 Arc 必須完全不變。
+        let fills_before = map.fills.clone();
+        let strokes_before = map.strokes.clone();
+        town_colors[0] = theme::INTENSITY[4];
+        map.update_cache(view, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, true, "只改填色");
+        assert_mesh_arc_eq(&fills_before, &map.fills, false, "只改填色");
+
+        // 只有鄉鎮邊框色出現（EEW 白框）時：描邊重建，填色沿用。
+        let fills_before = map.fills.clone();
+        let strokes_before = map.strokes.clone();
+        style.town_strokes = Some(&town_strokes);
+        map.update_cache(view, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "新增鄉鎮邊框色");
+        assert_mesh_arc_eq(&fills_before, &map.fills, true, "新增鄉鎮邊框色");
+
+        // 鄉鎮邊框色內容微調（某鄉鎮變白框）：描邊重建。
+        let strokes_before = map.strokes.clone();
+        town_strokes[3] = theme::TEXT;
+        map.update_cache(view, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "白框範圍改變");
+
+        // 重複傳入相同的鄉鎮邊框色：內容沒變，描邊與填色都不重建。
+        let fills_before = map.fills.clone();
+        let strokes_before = map.strokes.clone();
+        map.update_cache(view, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, true, "重複相同邊框色");
+        assert_mesh_arc_eq(&fills_before, &map.fills, true, "重複相同邊框色");
+
+        // 視角改變（縮放或平移）：填色與描邊都重建。
+        let fills_before = map.fills.clone();
+        let strokes_before = map.strokes.clone();
+        let zoomed = MapView {
+            center: view.center,
+            zoom: view.zoom * 1.2,
+        };
+        map.update_cache(zoomed, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "縮放改變");
+        assert_mesh_arc_eq(&fills_before, &map.fills, false, "縮放改變");
+
+        // 縣市層開關切換（例如進入 EEW hide_counties）：兩者都重建。
+        let fills_before = map.fills.clone();
+        let strokes_before = map.strokes.clone();
+        style.hide_counties = true;
+        map.update_cache(zoomed, rect, 1.0, 1, &style);
+        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "切換縣市層開關");
+        assert_mesh_arc_eq(&fills_before, &map.fills, false, "切換縣市層開關");
     }
 
     /// 地形暈渲貼圖資產：壓縮檔必須能解出預期尺寸的 RGBA，且四角海上透明、陸地有陰影。

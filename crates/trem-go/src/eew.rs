@@ -204,13 +204,18 @@ impl EewBoard {
         &self.active
     }
 
-    /// 目前要顯示的預警 —— 多場時每 2 秒輪播（`now` 是毫秒）。
-    pub fn current(&self, now: u64) -> Option<&ActiveEew> {
+    /// 目前輪播顯示的是 `active` 裡第幾場 —— 多場時每 2 秒輪播（`now` 是毫秒）。
+    pub fn current_index(&self, now: u64) -> Option<usize> {
         if self.active.is_empty() {
             return None;
         }
-        let index = (now / 2_000) as usize % self.active.len();
-        self.active.get(index)
+        Some((now / 2_000) as usize % self.active.len())
+    }
+
+    /// 目前要顯示的預警 —— 多場時每 2 秒輪播（`now` 是毫秒）。
+    pub fn current(&self, now: u64) -> Option<&ActiveEew> {
+        self.current_index(now)
+            .and_then(|index| self.active.get(index))
     }
 
     /// 把一份警報快照套進來，回傳該處理的訊號（僅供測試用）。

@@ -425,12 +425,16 @@ pub struct TremGo {
     shake_shown_ms: u64,
     /// 自動對焦是否正鎖在震度速報的短暫覆蓋上。
     shake_focusing: bool,
+    /// 上一幀地圖是否在顯示震度速報覆蓋色 —— 用來在 7.5 秒到期當下重算填色。
+    shake_overlay_on_map: bool,
+    /// 上一幀地圖著色對應的輪播 EEW 索引 —— 多場 EEW 輪播切換時讓地圖底色跟著換。
+    map_eew_index: Option<usize>,
     connection: Connection,
     /// 滑鼠懸停的鄉鎮（`map.towns` 的索引）與畫面座標。
     hovered_town: Option<(usize, Pos2)>,
     /// 地圖的畫面範圍。
     map_rect: Rect,
-    /// 底圖著色版本 —— 變動時才重算 mesh。
+    /// 底圖填色版本 —— 變動時才重算填色 mesh（描邊網格由地圖模組自行判斷，不受此影響）。
     revision: u64,
     /// 是否已經依實際視窗大小調整過預設視角。
     fitted: bool,
@@ -564,6 +568,8 @@ impl TremGo {
             shake: None,
             shake_shown_ms: 0,
             shake_focusing: false,
+            shake_overlay_on_map: false,
+            map_eew_index: None,
             connection: Connection::Connecting,
             hovered_town: None,
             map_rect: Rect::NOTHING,
@@ -920,10 +926,7 @@ impl TremGo {
                 }
                 FeedMessage::Stations(records) => self.set_stations(records),
                 FeedMessage::Reports(list) => self.merge_reports(list),
-                FeedMessage::ReportDetail(detail) => {
-                    self.cache_report_detail(*detail);
-                    self.revision += 1;
-                }
+                FeedMessage::ReportDetail(detail) => self.cache_report_detail(*detail),
                 FeedMessage::Failed { what, reason } => {
                     self.set_notice(format!("{what}載入失敗：{reason}"));
                 }
@@ -1063,6 +1066,8 @@ impl TremGo {
         self.shake = None;
         self.shake_shown_ms = 0;
         self.shake_focusing = false;
+        self.shake_overlay_on_map = false;
+        self.map_eew_index = None;
         self.connection = Connection::Connecting;
         self.last_rts_alert_ms = 0;
         self.rts_was_alert = false;
@@ -1198,7 +1203,6 @@ impl TremGo {
         }
         self.clf_probs = None;
         self.refresh_clf();
-        self.revision += 1;
     }
 
     /// 依音效總開關與個別音效開關播放音效。
@@ -1373,7 +1377,6 @@ impl TremGo {
                 };
                 self.reading = frame.stations;
                 self.rts_eq = frame.eq;
-                self.revision += 1;
             }
             Event::Eew(list) => {
                 let now = self.now_ms();
@@ -1430,7 +1433,6 @@ impl TremGo {
                                 self.bring_window_forward(false);
                             }
                         }
-                        self.revision += 1;
                     }
                     Err(error) => log::warn!("地震報告解析失敗：{error}"),
                 }
@@ -4320,11 +4322,18 @@ impl TremGo {
                     .layout_no_wrap(text.clone(), font.clone(), theme::TEXT)
                     .size()
                     .x;
-                let template_w = ui
-                    .painter()
-                    .layout_no_wrap("8888/88/88 88:88:88".to_string(), font.clone(), theme::TEXT)
-                    .size()
-                    .x;
+                // 範本寬度只與固定字級有關（DPI 由 ctx zoom factor 處理），量一次快取即可。
+                static TEMPLATE_W: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                let template_w = *TEMPLATE_W.get_or_init(|| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            "8888/88/88 88:88:88".to_string(),
+                            font.clone(),
+                            theme::TEXT,
+                        )
+                        .size()
+                        .x
+                });
                 let width = text_w.max(template_w) + 20.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
                 let painter = ui.painter();
@@ -4617,6 +4626,22 @@ impl eframe::App for TremGo {
         self.expire_shake(now);
         let signals = self.board.expire(now);
         self.handle_signals(signals);
+        // 底圖填色會隨時間改變的來源（震度速報 7.5 秒退場、多場 EEW 每 2 秒輪播）直接在此追蹤。
+        // 過去靠每秒 RTS 心跳順便 bump revision 才會換色（最慢晚 1 秒，且白做工重三角化描邊）；
+        // 現在只在狀態真的翻轉時重算填色，並在 7.5 秒到點時精準排程一次重繪。
+        let shake_on_map = self.shake_overlay_active();
+        let eew_index = self.board.current_index(now);
+        if shake_on_map != self.shake_overlay_on_map || eew_index != self.map_eew_index {
+            self.shake_overlay_on_map = shake_on_map;
+            self.map_eew_index = eew_index;
+            self.revision += 1;
+        }
+        if shake_on_map {
+            let elapsed = clock::now_millis().saturating_sub(self.shake_shown_ms);
+            let remaining = SHAKE_OVERLAY_MS.saturating_sub(elapsed).max(1);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(remaining));
+        }
         self.handle_screenshot(ui.ctx());
 
         // 系統匣要在事件迴圈跑起來之後建立（macOS 的限制）；截圖模式短暫開窗就結束，不需要系統匣。
@@ -5274,6 +5299,9 @@ fn fit_text(
 }
 
 /// 把文字截到指定寬度，超出時以「…」結尾。
+///
+/// 用 `partition_point` 找最長塞得下的字元前綴並重複使用單一緩衝字串
+/// （O(log n) 次排版、每次一次配置），取代原本逐字遞減、每步三次 String 配置再排版的 O(n²) 做法。
 fn truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
     let full = painter
         .layout_no_wrap(text.to_string(), font.clone(), theme::TEXT)
@@ -5282,20 +5310,34 @@ fn truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_wid
     if full <= max_width {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut end = chars.len().saturating_sub(1);
-    while end > 0 {
-        let candidate = format!("{}…", chars[..end].iter().collect::<String>());
-        let width = painter
-            .layout_no_wrap(candidate.clone(), font.clone(), theme::TEXT)
-            .size()
-            .x;
-        if width <= max_width {
-            return candidate;
-        }
-        end -= 1;
+    // 連單獨的省略號都塞不下時，維持原本回傳省略號的行為。
+    let ellipsis_w = painter
+        .layout_no_wrap("…".to_string(), font.clone(), theme::TEXT)
+        .size()
+        .x;
+    if ellipsis_w > max_width {
+        return "…".to_string();
     }
-    "…".to_string()
+    // 每個字元起始的 byte 位置（開頭是 0），不含最後的 `text.len()`——完整字串已確認超寬。
+    let char_starts: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    let mut buf = String::with_capacity(text.len() + 3);
+    let fit = char_starts.partition_point(|&start| {
+        buf.clear();
+        buf.push_str(&text[..start]);
+        buf.push('…');
+        painter
+            .layout_no_wrap(buf.clone(), font.clone(), theme::TEXT)
+            .size()
+            .x
+            <= max_width
+    });
+    // `char_starts[i]` 是第 i 個字元的 byte 起點（也是前 i 個字元的終點），`partition_point`
+    // 回傳塞得下的候選個數 `fit`（i = 0 是純省略號候選），故最大可行索引是 `fit - 1`。
+    let prefix_end = char_starts.get(fit.saturating_sub(1)).copied().unwrap_or(0);
+    buf.clear();
+    buf.push_str(&text[..prefix_end]);
+    buf.push('…');
+    buf
 }
 
 /// 測站的（縣市, 鄉鎮）顯示字串。
@@ -6213,6 +6255,11 @@ fn report_drawer_item(
     let appear = fx.appear.clamp(0.0, 1.0);
     let alloc_h = (body_h * appear + REPORT_CARD_FOOTER_H * footer_open).max(0.5);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, alloc_h), Sense::hover());
+    // 展開清單捲出可視範圍的卡只推進佈局游標（維持捲動總高度與下方卡位置），
+    // 不再註冊互動熱區、配置字串或產生繪製網格。
+    if !rect.intersects(ui.painter().clip_rect()) {
+        return None;
+    }
     let response = ui
         .interact(rect, card_id, Sense::click())
         .on_hover_text(item.loc.as_str());
