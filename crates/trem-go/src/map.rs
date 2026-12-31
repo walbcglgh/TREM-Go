@@ -1071,17 +1071,24 @@ mod tests {
     /// 只有視角、縣市層開關或鄉鎮邊框色（EEW 白框）改變時才重建描邊。
     #[test]
     fn map_stroke_cache_survives_revision_bumps() {
-        fn assert_mesh_arc_eq(before: &[Shape], after: &[Shape], expect_same: bool, label: &str) {
-            assert_eq!(before.len(), after.len(), "{label}：網格數量應一致");
-            for (a, b) in before.iter().zip(after) {
-                match (a, b) {
-                    (Shape::Mesh(a), Shape::Mesh(b)) => assert_eq!(
-                        Arc::ptr_eq(a, b),
-                        expect_same,
-                        "{label}：Arc 是否共用與預期不符"
-                    ),
-                    _ => panic!("{label}：預期 Mesh shape"),
-                }
+        fn assert_meshes_state(before: &[Shape], after: &[Shape], reused: bool, label: &str) {
+            let collect_meshes = |shapes: &[Shape]| {
+                shapes
+                    .iter()
+                    .map(|s| match s {
+                        Shape::Mesh(m) => Arc::clone(m),
+                        other => panic!("{label}：預期 Mesh，實際 {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let old = collect_meshes(before);
+            let new = collect_meshes(after);
+            if reused {
+                assert_eq!(new.len(), old.len(), "{label}：沿用時網格數量不變");
+            }
+            for mesh in &new {
+                let is_old = old.iter().any(|m| Arc::ptr_eq(m, mesh));
+                assert_eq!(is_old, reused, "{label}：網格 Arc 是否沿用與預期不符");
             }
         }
 
@@ -1105,16 +1112,16 @@ mod tests {
         let fills_before = map.fills.clone();
         let strokes_before = map.strokes.clone();
         map.update_cache(view, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, true, "只改填色");
-        assert_mesh_arc_eq(&fills_before, &map.fills, false, "只改填色");
+        assert_meshes_state(&strokes_before, &map.strokes, true, "只改填色");
+        assert_meshes_state(&fills_before, &map.fills, false, "只改填色");
 
         // 只有鄉鎮邊框色出現（EEW 白框）時：描邊重建，填色沿用。
         let fills_before = map.fills.clone();
         let strokes_before = map.strokes.clone();
         style.town_strokes = Some(&town_strokes);
         map.update_cache(view, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "新增鄉鎮邊框色");
-        assert_mesh_arc_eq(&fills_before, &map.fills, true, "新增鄉鎮邊框色");
+        assert_meshes_state(&strokes_before, &map.strokes, false, "新增鄉鎮邊框色");
+        assert_meshes_state(&fills_before, &map.fills, true, "新增鄉鎮邊框色");
 
         // 鄉鎮邊框色內容微調（某鄉鎮變白框）：描邊重建。
         let strokes_before = map.strokes.clone();
@@ -1122,14 +1129,14 @@ mod tests {
         town_strokes_white[3] = theme::TEXT;
         style.town_strokes = Some(&town_strokes_white);
         map.update_cache(view, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "白框範圍改變");
+        assert_meshes_state(&strokes_before, &map.strokes, false, "白框範圍改變");
 
         // 重複傳入相同的鄉鎮邊框色：內容沒變，描邊與填色都不重建。
         let fills_before = map.fills.clone();
         let strokes_before = map.strokes.clone();
         map.update_cache(view, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, true, "重複相同邊框色");
-        assert_mesh_arc_eq(&fills_before, &map.fills, true, "重複相同邊框色");
+        assert_meshes_state(&strokes_before, &map.strokes, true, "重複相同邊框色");
+        assert_meshes_state(&fills_before, &map.fills, true, "重複相同邊框色");
 
         // 視角改變（縮放或平移）：填色與描邊都重建。
         let fills_before = map.fills.clone();
@@ -1139,16 +1146,16 @@ mod tests {
             zoom: view.zoom * 1.2,
         };
         map.update_cache(zoomed, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "縮放改變");
-        assert_mesh_arc_eq(&fills_before, &map.fills, false, "縮放改變");
+        assert_meshes_state(&strokes_before, &map.strokes, false, "縮放改變");
+        assert_meshes_state(&fills_before, &map.fills, false, "縮放改變");
 
-        // 縣市層開關切換（例如進入 EEW hide_counties）：兩者都重建。
+        // 縣市層開關切換（例如進入 EEW hide_counties）：兩者都重建（網格個數也隨之改變）。
         let fills_before = map.fills.clone();
         let strokes_before = map.strokes.clone();
         style.hide_counties = true;
         map.update_cache(zoomed, rect, 1.0, 1, &style);
-        assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "切換縣市層開關");
-        assert_mesh_arc_eq(&fills_before, &map.fills, false, "切換縣市層開關");
+        assert_meshes_state(&strokes_before, &map.strokes, false, "切換縣市層開關");
+        assert_meshes_state(&fills_before, &map.fills, false, "切換縣市層開關");
     }
 
     /// 地形暈渲貼圖資產：壓縮檔必須能解出預期尺寸的 RGBA，且四角海上透明、陸地有陰影。
