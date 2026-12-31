@@ -7,7 +7,9 @@ use crate::audio::{Audio, Clip};
 use crate::boxes;
 use crate::clf::ClfModel;
 use crate::clock;
-use crate::config::{sanitize_ui_scale, Config, IdleMap, UI_SCALE_MAX, UI_SCALE_MIN};
+use crate::config::{
+    sanitize_ui_scale, Config, HillshadeLevel, IdleMap, UI_SCALE_MAX, UI_SCALE_MIN,
+};
 use crate::eew::{ActiveEew, EewBoard, Signal, Status};
 use crate::estimate::{distance_km, epicenter_distance, local_countdown};
 use crate::feed::{Feed, FeedMessage};
@@ -1523,6 +1525,7 @@ impl TremGo {
             town_strokes: town_strokes.as_deref(),
             hide_counties: eew_active,
             force_towns: eew_active,
+            hillshade_strength: hillshade_strength(self.config.behavior.map_hillshade),
         };
         self.map
             .paint(&painter, self.view, rect, self.revision, &style);
@@ -3201,6 +3204,7 @@ impl TremGo {
 
         let mut idle_changed = false;
         let mut auto_changed = false;
+        let mut hillshade_changed = false;
         settings_group(ui, "地圖", |ui| {
             settings_row_split(ui, false, "無地震時顯示", None, |ui| {
                 if setting_select_idle(ui, &mut self.config.behavior.idle_map) {
@@ -3216,7 +3220,22 @@ impl TremGo {
                     auto_changed = true;
                 }
             });
+            settings_row_split(
+                ui,
+                true,
+                "地形暈渲",
+                Some("山脈陰影疊在陸地上；關閉時不載入貼圖"),
+                |ui| {
+                    if setting_select_hillshade(ui, &mut self.config.behavior.map_hillshade) {
+                        hillshade_changed = true;
+                    }
+                },
+            );
         });
+        if hillshade_changed {
+            changes.save = true;
+            self.ctx.request_repaint();
+        }
         if idle_changed {
             changes.save = true;
             self.focused_report = None;
@@ -5380,6 +5399,49 @@ fn setting_select_idle(ui: &mut Ui, value: &mut IdleMap) -> bool {
     setting_dropdown(
         ui,
         egui::Id::unique("settings-idle-map-popup"),
+        216.0,
+        &options,
+        value,
+    )
+}
+
+/// 「地形暈渲」選項文字。
+fn hillshade_label(value: HillshadeLevel) -> &'static str {
+    match value {
+        HillshadeLevel::Off => "關閉",
+        HillshadeLevel::Normal => "標準",
+        HillshadeLevel::Strong => "明顯",
+    }
+}
+
+/// 「地形暈渲」的貼圖強度倍率（0.0 代表關閉、不載入貼圖）。
+fn hillshade_strength(value: HillshadeLevel) -> f32 {
+    match value {
+        HillshadeLevel::Off => 0.0,
+        HillshadeLevel::Normal => 0.62,
+        HillshadeLevel::Strong => 1.0,
+    }
+}
+
+/// 「地形暈渲」下拉選單 —— 寬度與上面的「無地震時顯示」對齊。
+fn setting_select_hillshade(ui: &mut Ui, value: &mut HillshadeLevel) -> bool {
+    let options = [
+        (
+            HillshadeLevel::Off,
+            hillshade_label(HillshadeLevel::Off).to_string(),
+        ),
+        (
+            HillshadeLevel::Normal,
+            hillshade_label(HillshadeLevel::Normal).to_string(),
+        ),
+        (
+            HillshadeLevel::Strong,
+            hillshade_label(HillshadeLevel::Strong).to_string(),
+        ),
+    ];
+    setting_dropdown(
+        ui,
+        egui::Id::unique("settings-hillshade-popup"),
         216.0,
         &options,
         value,

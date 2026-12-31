@@ -44,6 +44,23 @@ pub enum IdleMap {
     Rts,
 }
 
+/// 地圖上的地形暈渲（疊在臺灣陸地上的離線山脈陰影）。
+///
+/// 貼圖只有一張，三檔差異只是疊加強度；關閉時完全不載入貼圖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HillshadeLevel {
+    /// 關閉：不載入也不顯示。
+    #[serde(rename = "off")]
+    Off,
+    /// 標準：自然呈現山脈起伏（預設）。
+    #[default]
+    #[serde(rename = "normal")]
+    Normal,
+    /// 明顯：加強陰影與亮面對比。
+    #[serde(rename = "strong")]
+    Strong,
+}
+
 /// 整體設定。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -140,6 +157,9 @@ pub struct BehaviorConfig {
     /// 介面動畫：按鈕懸停、按下、開關與選取切換的平滑過渡（關閉後直接切換）。
     #[serde(default = "default_true")]
     pub animations: bool,
+    /// 地圖地形暈渲（預設標準；關閉時不載入貼圖、釋放顯示記憶體）。
+    #[serde(default)]
+    pub map_hillshade: HillshadeLevel,
 }
 
 /// 更新用的 minisign 公鑰（base64）。
@@ -210,6 +230,7 @@ impl Default for BehaviorConfig {
             autostart_show_window: false,
             ui_scale: 1.0,
             animations: true,
+            map_hillshade: HillshadeLevel::Normal,
         }
     }
 }

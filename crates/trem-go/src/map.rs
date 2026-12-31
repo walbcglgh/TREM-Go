@@ -24,6 +24,19 @@ const KR_JSON: &str = include_str!("../assets/map/kr.json");
 /// 縮放超過這個值才畫鄉鎮邊界 —— 整個臺灣的視角下畫 368 個鄉鎮只會糊成一片。
 pub const TOWN_ZOOM_THRESHOLD: f32 = 520.0;
 
+/// 地形暈渲貼圖：離線由公開高程資料烘焙成 8 位元灰階 alpha（premultiplied RGBA）後以 zlib 壓縮。
+///
+/// 只覆蓋臺灣本島與澎湖一帶的經緯範圍，非陸地像素 alpha 為 0，疊上去不會影響海洋。
+/// 尺寸刻意控制在 1024×1360（解碼後約 5.3 MiB、含 mipmap 約 7.1 MiB GPU 記憶體），
+/// 並在使用者選「關閉」時完全不載入。
+const HILLSHADE_ZLIB: &[u8] = include_bytes!("../assets/map/hillshade.rgba.zlib");
+const HILLSHADE_W: usize = 1024;
+const HILLSHADE_H: usize = 1360;
+const HILLSHADE_LON_MIN: f64 = 119.15;
+const HILLSHADE_LON_MAX: f64 = 122.08;
+const HILLSHADE_LAT_MIN: f64 = 21.8362;
+const HILLSHADE_LAT_MAX: f64 = 25.4038;
+
 /// 一個三角化過的多邊形。
 #[derive(Debug, Clone)]
 pub struct Polygon {
@@ -193,6 +206,8 @@ pub struct MapStyle<'a> {
     pub hide_counties: bool,
     /// 不論縮放都顯示鄉鎮層。
     pub force_towns: bool,
+    /// 地形暈渲強度倍率（0.0 = 關閉且不載入貼圖、0.62 = 標準、1.0 = 明顯）。
+    pub hillshade_strength: f32,
 }
 
 /// 底圖快取的鍵 —— 視窗、畫面範圍或著色變了才重算。
@@ -215,7 +230,10 @@ pub struct Map {
     /// 368 個鄉鎮。
     pub towns: Layer,
     key: Option<CacheKey>,
-    shapes: Vec<Shape>,
+    fills: Vec<Shape>,
+    strokes: Vec<Shape>,
+    /// 延遲載入的地形暈渲貼圖；關閉設定時設回 `None` 以釋放顯示記憶體。
+    hillshade_tex: Option<egui::TextureHandle>,
 }
 
 impl Map {
@@ -252,7 +270,9 @@ impl Map {
             counties,
             towns,
             key: None,
-            shapes: Vec::new(),
+            fills: Vec::new(),
+            strokes: Vec::new(),
+            hillshade_tex: None,
         })
     }
 
@@ -281,16 +301,25 @@ impl Map {
         }
         // 快取的 shape 全部已三角化成 `Shape::Mesh`（內部 `Arc<Mesh>`），
         // 每幀只是複製幾個 `Arc` 指標再交給 egui 合併頂點，不再逐環三角化邊界線。
-        painter.extend(self.shapes.iter().cloned());
+        // 順序：填色 → 地形暈渲 → 邊界線，讓山脈陰影不會蓋掉縣界與鄉鎮界。
+        painter.extend(self.fills.iter().cloned());
+        if style.hillshade_strength > 0.0 {
+            self.paint_hillshade(painter, view, rect, style.hillshade_strength);
+        } else if self.hillshade_tex.is_some() {
+            self.hillshade_tex = None;
+        }
+        painter.extend(self.strokes.iter().cloned());
     }
 
-    /// 視角、著色或 DPI 改變時重建底圖網格快取（最多五個合併後的 `Arc<Mesh>`）。
+    /// 視角、著色或 DPI 改變時重建底圖網格快取（填色與描邊各最多三個合併後的 `Arc<Mesh>`）。
     fn rebuild_cache(&mut self, key: CacheKey, style: &MapStyle<'_>) {
-        self.shapes.clear();
+        self.fills.clear();
+        self.strokes.clear();
         let neighbor_colors = vec![theme::BACKGROUND_VARIANT; self.neighbors.districts.len()];
         push_layer(
             &self.neighbors,
-            &mut self.shapes,
+            &mut self.fills,
+            &mut self.strokes,
             key.view,
             key.rect,
             &neighbor_colors,
@@ -302,7 +331,8 @@ impl Map {
         if !style.hide_counties {
             push_layer(
                 &self.counties,
-                &mut self.shapes,
+                &mut self.fills,
+                &mut self.strokes,
                 key.view,
                 key.rect,
                 style.county_colors,
@@ -314,7 +344,8 @@ impl Map {
         if style.force_towns || key.view.zoom >= TOWN_ZOOM_THRESHOLD {
             push_layer(
                 &self.towns,
-                &mut self.shapes,
+                &mut self.fills,
+                &mut self.strokes,
                 key.view,
                 key.rect,
                 style.town_colors,
@@ -323,6 +354,66 @@ impl Map {
                 key.pixels_per_point,
             );
         }
+    }
+
+    /// 疊上地形暈渲貼圖（只覆蓋陸地的半透明黑白陰影，不影響海洋）。
+    fn paint_hillshade(&mut self, painter: &Painter, view: MapView, rect: Rect, strength: f32) {
+        if let Some(texture) = self.hillshade_texture(painter.ctx()) {
+            // 貼圖本身已是最大強度，縮小時用頂點顏色的灰階值等比例縮放顏色與 alpha，
+            // 不必為不同檔位另存貼圖或重建紋理。
+            let gray = (strength.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let tint = Color32::from_rgba_premultiplied(gray, gray, gray, gray);
+            let corners = [
+                (
+                    project(HILLSHADE_LON_MIN, HILLSHADE_LAT_MAX),
+                    pos2(0.0, 0.0),
+                ),
+                (
+                    project(HILLSHADE_LON_MAX, HILLSHADE_LAT_MAX),
+                    pos2(1.0, 0.0),
+                ),
+                (
+                    project(HILLSHADE_LON_MAX, HILLSHADE_LAT_MIN),
+                    pos2(1.0, 1.0),
+                ),
+                (
+                    project(HILLSHADE_LON_MIN, HILLSHADE_LAT_MIN),
+                    pos2(0.0, 1.0),
+                ),
+            ];
+            let mut mesh = Mesh::with_texture(texture.id());
+            for (plane, uv) in corners {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: view.to_screen(plane, rect),
+                    uv,
+                    color: tint,
+                });
+            }
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(Shape::Mesh(Arc::new(mesh)));
+        }
+    }
+
+    /// 第一次需要時才解壓並上傳貼圖（含 mipmap，縮小看全台時不會產生摩爾紋）。
+    fn hillshade_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if self.hillshade_tex.is_none() {
+            use std::io::Read;
+            let mut rgba = Vec::with_capacity(HILLSHADE_W * HILLSHADE_H * 4);
+            flate2::read::ZlibDecoder::new(HILLSHADE_ZLIB)
+                .read_to_end(&mut rgba)
+                .ok()?;
+            if rgba.len() != HILLSHADE_W * HILLSHADE_H * 4 {
+                return None;
+            }
+            let image =
+                egui::ColorImage::from_rgba_premultiplied([HILLSHADE_W, HILLSHADE_H], &rgba);
+            let options = egui::TextureOptions {
+                mipmap_mode: Some(egui::TextureFilter::Linear),
+                ..egui::TextureOptions::LINEAR
+            };
+            self.hillshade_tex = Some(ctx.load_texture("tw-terrain-hillshade", image, options));
+        }
+        self.hillshade_tex.clone()
     }
 
     /// 螢幕座標 `pos` 落在哪個鄉鎮裡。
@@ -444,7 +535,8 @@ fn outline_points(ring: &[Vec2], view: MapView, rect: Rect) -> Option<Vec<Pos2>>
 #[allow(clippy::too_many_arguments)]
 fn push_layer(
     layer: &Layer,
-    shapes: &mut Vec<Shape>,
+    fills: &mut Vec<Shape>,
+    strokes: &mut Vec<Shape>,
     view: MapView,
     rect: Rect,
     colors: &[Color32],
@@ -500,10 +592,10 @@ fn push_layer(
     }
 
     if !fill_mesh.is_empty() {
-        shapes.push(Shape::Mesh(Arc::new(fill_mesh)));
+        fills.push(Shape::Mesh(Arc::new(fill_mesh)));
     }
     if !stroke_mesh.is_empty() {
-        shapes.push(Shape::Mesh(Arc::new(stroke_mesh)));
+        strokes.push(Shape::Mesh(Arc::new(stroke_mesh)));
     }
 }
 
@@ -862,27 +954,54 @@ mod tests {
             town_strokes: None,
             hide_counties: false,
             force_towns: true,
+            hillshade_strength: 0.0,
         };
         map.rebuild_cache(key, &style);
 
         // 只剩少數合併好的網格，且全部是可直接畫的三角形 Mesh（無每幀重算的 Path）。
-        assert!(
-            map.shapes.len() <= 5,
-            "預期最多五個網格，實際 {}",
-            map.shapes.len()
-        );
-        assert!(map.shapes.iter().all(|s| matches!(s, Shape::Mesh(_))));
-        for shape in &map.shapes {
+        let total = map.fills.len() + map.strokes.len();
+        assert!(total <= 5, "預期最多五個網格，實際 {total}");
+        assert!(map.fills.iter().all(|s| matches!(s, Shape::Mesh(_))));
+        assert!(map.strokes.iter().all(|s| matches!(s, Shape::Mesh(_))));
+        for shape in map.fills.iter().chain(map.strokes.iter()) {
             if let Shape::Mesh(mesh) = shape {
                 assert!(mesh.is_valid());
             }
         }
         // 確保描邊也有真的被三角化成線條三角形（不只填色網格）。
         assert!(
-            map.shapes
+            map.strokes
                 .iter()
                 .any(|s| matches!(s, Shape::Mesh(m) if m.vertices.len() > 20_000)),
             "描邊應該已經三角化成大量頂點"
+        );
+    }
+
+    /// 地形暈渲貼圖資產：壓縮檔必須能解出預期尺寸的 RGBA，且四角海上透明、陸地有陰影。
+    #[test]
+    fn hillshade_asset_matches_size_and_alpha() {
+        use std::io::Read;
+        let mut rgba = Vec::new();
+        flate2::read::ZlibDecoder::new(HILLSHADE_ZLIB)
+            .read_to_end(&mut rgba)
+            .expect("地形暈渲貼圖解壓");
+        assert_eq!(rgba.len(), HILLSHADE_W * HILLSHADE_H * 4);
+        for (x, y) in [
+            (0, 0),
+            (HILLSHADE_W - 1, 0),
+            (0, HILLSHADE_H - 1),
+            (HILLSHADE_W - 1, HILLSHADE_H - 1),
+        ] {
+            assert_eq!(
+                rgba[(y * HILLSHADE_W + x) * 4 + 3],
+                0,
+                "四角皆為海上應全透明"
+            );
+        }
+        let non_zero = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
+        assert!(
+            non_zero > HILLSHADE_W * HILLSHADE_H / 10,
+            "陸地上應有地形陰影（目前非透明像素 {non_zero}）"
         );
     }
 }
