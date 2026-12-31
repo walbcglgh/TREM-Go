@@ -53,6 +53,8 @@ pub const WAVE_S_WARN: Color32 = Color32::from_rgb(0xff, 0xa5, 0x00);
 /// S 波波前圓 —— 警報，也是震央叉叉的顏色（舊版 `#f22`）。
 pub const WAVE_S_ALERT: Color32 = Color32::from_rgb(0xff, 0x22, 0x22);
 
+/// 警示黃（TREM-Lite `theme.css` `--warning`）—— 有編號（顯著有感）地震報告的規模色。
+pub const WARNING: Color32 = Color32::from_rgb(0xff, 0xca, 0x00);
 /// EEW 資訊卡的標題底色：注意報（舊版 `#fb0`，黑字）。
 pub const EEW_WARN: Color32 = Color32::from_rgb(0xff, 0xbb, 0x00);
 /// EEW 資訊卡的標題底色：警報（舊版 `#f22`）。

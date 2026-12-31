@@ -126,6 +126,13 @@ fn press_amounts(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool
     (hover, press)
 }
 
+/// 實心按鈕的底色：平時 `SURFACE`、懸停提亮 1.25 倍、按住加深至 0.75 倍。
+/// 所有自繪實心按鈕共用同一組比例，避免不同按鈕的按下方向不一致。
+fn surface_button_fill(hover: f32, press: f32) -> Color32 {
+    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
+    theme::mix(fill, theme::SURFACE.linear_multiply(0.75), press)
+}
+
 /// 縣市顯示順序（北到南，與 TREM-Lite `region` 表一致）。
 const CITY_ORDER: [&str; 22] = [
     "基隆市",
@@ -4223,7 +4230,7 @@ impl TremGo {
                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
-                        let home = icon_button(ui, "");
+                        let home = icon_button(ui);
                         paint_home_icon(ui.painter(), home.rect.center(), theme::TEXT);
                         let tip = if self.focus_locked {
                             "回到臺灣全圖並恢復自動對焦（目前手動鎖定中）"
@@ -4233,7 +4240,7 @@ impl TremGo {
                         if home.on_hover_text(tip).clicked() {
                             self.fit_taiwan();
                         }
-                        let gear = icon_button(ui, "");
+                        let gear = icon_button(ui);
                         paint_gear_icon(ui.painter(), gear.rect.center(), theme::TEXT);
                         if gear.on_hover_text("設定").clicked() {
                             if self.settings.open {
@@ -5209,8 +5216,8 @@ fn update_pill(ui: &mut Ui, version: &str) -> Response {
     response
 }
 
-/// 音效試聽膠囊按鈕 —— 左邊是自繪的播放三角形（字型沒有 ▶ 符號），右邊是文字。
-fn pill_button(ui: &mut Ui, text: &str) -> Response {
+/// 音效試聽按鈕（圓角方形）—— 左邊是自繪的播放三角形（字型沒有 ▶ 符號），右邊是文字。
+fn sound_preview_button(ui: &mut Ui, text: &str) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), theme::bold(13.0), theme::TEXT);
@@ -5226,8 +5233,7 @@ fn pill_button(ui: &mut Ui, text: &str) -> Response {
         response.hovered(),
         response.is_pointer_button_down_on(),
     );
-    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
-    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(1.45), press);
+    let fill = surface_button_fill(hover, press);
     ui.painter().rect_filled(rect, theme::RADIUS_CONTROL, fill);
     let content_w = icon_w + icon_gap + galley.size().x;
     let start_x = rect.center().x - content_w * 0.5;
@@ -5252,8 +5258,9 @@ fn pill_button(ui: &mut Ui, text: &str) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 圖示按鈕 —— 圓角方形、統一底色，懸停與按下時平滑加深（與左下角時間面板同一套方形語言）。
-fn icon_button(ui: &mut Ui, glyph: &str) -> Response {
+/// 圖示按鈕 —— 圓角方形、統一底色，懸停提亮、按住加深（與設定按鈕同一套按壓語言）。
+/// 圖示本身由呼叫端用向量筆畫繪製，這裡只畫底板與互動熱區。
+fn icon_button(ui: &mut Ui) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
     let (hover, press) = press_amounts(
         ui.ctx(),
@@ -5261,16 +5268,8 @@ fn icon_button(ui: &mut Ui, glyph: &str) -> Response {
         response.hovered(),
         response.is_pointer_button_down_on(),
     );
-    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
-    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(1.5), press);
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        theme::body(20.0),
-        theme::TEXT,
-    );
+    let fill = surface_button_fill(hover, press);
+    ui.painter().rect_filled(rect, theme::RADIUS_CONTROL, fill);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -5465,20 +5464,92 @@ fn paint_home_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     );
 }
 
+/// 設定齒輪圖示：與 TREM-Lite `NavBar` 相同的 Lucide `Settings` 平滑齒形輪廓。
+/// 預先把 SVG 圓弧以端點－圓心公式展開成相對中心的折線頂點（24×24 viewBox 縮放 0.88 倍，
+/// 外徑約 17.6px，與房子圖示同尺寸級距），繪製時不需每幀算三角函式。
 fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    const OUTLINE: [(f32, f32); 73] = [
+        (-2.050, -6.920),
+        (-1.714, -7.866),
+        (-0.972, -8.540),
+        (0.000, -8.785),
+        (0.973, -8.540),
+        (1.715, -7.866),
+        (2.050, -6.920),
+        (2.211, -6.285),
+        (2.564, -5.732),
+        (3.072, -5.318),
+        (3.685, -5.085),
+        (4.340, -5.056),
+        (4.971, -5.235),
+        (5.956, -5.415),
+        (6.909, -5.109),
+        (7.605, -4.390),
+        (7.880, -3.428),
+        (7.669, -2.449),
+        (7.022, -1.686),
+        (6.552, -1.229),
+        (6.249, -0.648),
+        (6.145, 0.000),
+        (6.249, 0.647),
+        (6.552, 1.228),
+        (7.022, 1.685),
+        (7.669, 2.448),
+        (7.880, 3.427),
+        (7.605, 4.389),
+        (6.909, 5.108),
+        (5.956, 5.414),
+        (4.971, 5.234),
+        (4.340, 5.056),
+        (3.685, 5.084),
+        (3.072, 5.317),
+        (2.564, 5.731),
+        (2.211, 6.284),
+        (2.050, 6.919),
+        (1.715, 7.865),
+        (0.973, 8.540),
+        (0.000, 8.784),
+        (-0.972, 8.540),
+        (-1.714, 7.865),
+        (-2.050, 6.919),
+        (-2.210, 6.284),
+        (-2.563, 5.731),
+        (-3.072, 5.317),
+        (-3.685, 5.084),
+        (-4.340, 5.055),
+        (-4.971, 5.234),
+        (-5.956, 5.414),
+        (-6.909, 5.108),
+        (-7.605, 4.389),
+        (-7.880, 3.427),
+        (-7.669, 2.448),
+        (-7.022, 1.685),
+        (-6.552, 1.228),
+        (-6.249, 0.647),
+        (-6.145, 0.000),
+        (-6.249, -0.648),
+        (-6.552, -1.229),
+        (-7.022, -1.686),
+        (-7.668, -2.449),
+        (-7.879, -3.427),
+        (-7.604, -4.389),
+        (-6.908, -5.108),
+        (-5.956, -5.414),
+        (-4.972, -5.235),
+        (-4.341, -5.056),
+        (-3.686, -5.085),
+        (-3.073, -5.318),
+        (-2.565, -5.732),
+        (-2.212, -6.285),
+        (-2.051, -6.920),
+    ];
     let stroke = Stroke::new(1.8, color);
-    // 8 齒星形外框 + 中心孔，全部用線段與圓描邊。
-    let mut points = Vec::with_capacity(33);
-    for i in 0usize..32 {
-        let angle = std::f32::consts::TAU * i as f32 / 32.0;
-        let radius = if (i / 2).is_multiple_of(2) { 9.0 } else { 6.5 };
-        points.push(pos2(
-            center.x + radius * angle.cos(),
-            center.y + radius * angle.sin(),
-        ));
-    }
+    let points: Vec<Pos2> = OUTLINE
+        .iter()
+        .map(|&(dx, dy)| pos2(center.x + dx, center.y + dy))
+        .collect();
     painter.add(egui::Shape::closed_line(points, stroke));
-    painter.circle_stroke(center, 3.0, stroke);
+    painter.circle_stroke(center, 2.64, stroke);
 }
 
 /// 畫一段圓弧（角度制，0 度朝右、順時針為正）。
@@ -5801,8 +5872,7 @@ fn setting_button_enabled(ui: &mut Ui, text: &str, danger: bool, enabled: bool) 
     if !enabled {
         painter.multiply_opacity(ui.visuals().disabled_alpha());
     }
-    let fill = theme::mix(theme::SURFACE, theme::SURFACE.linear_multiply(1.25), hover);
-    let fill = theme::mix(fill, theme::SURFACE.linear_multiply(0.75), press);
+    let fill = surface_button_fill(hover, press);
     painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
     painter.galley(rect.center() - galley.size() / 2.0, galley, text_color);
     if enabled && response.hovered() {
@@ -6229,7 +6299,7 @@ fn audio_row(
         if setting_switch(ui, label, value) {
             changed = true;
         }
-        if pill_button(ui, "試聽").clicked() {
+        if sound_preview_button(ui, "試聽").clicked() {
             preview = true;
         }
     });
@@ -6259,6 +6329,17 @@ fn short_location(loc: &str) -> String {
     } else {
         short.to_string()
     }
+}
+
+/// 是否為有編號的顯著有感地震報告（對齊 TREM-Lite `magnitudeStyle` 與舊版 `report.js` 的判斷）。
+///
+/// 報告 `id` 第一段是「民國年 3 碼＋當年序號 3 碼」（如 `115084-2026-1231-054119` 的第一段 `115084`），
+/// 未編號的小區域報告第一段為 `115000`；TREM-Lite 以第一段是否包含 `"000"` 區分
+/// （三位數序號中只有 `000` 會含連續三個零，`001`、`010`、`100` 皆不會誤判）。
+/// 額外要求第一段非空，避免空 `id` 被當成有編號。
+fn is_numbered_report(id: &str) -> bool {
+    let head = id.split_once('-').map_or(id, |(head, _)| head);
+    !head.is_empty() && !head.contains("000")
 }
 
 /// 右緣地震報告島的一列：最新一筆用稍大的卡片（featured），其餘用標準卡，
@@ -6311,6 +6392,12 @@ fn report_drawer_item(
         response.hovered(),
         theme::ANIM_CARD,
     );
+    let press_t = anim_bool(
+        ui.ctx(),
+        card_id.with("press"),
+        response.is_pointer_button_down_on(),
+        theme::ANIM_PRESS,
+    );
     let fill = theme::mix(theme::CARD, theme::CARD_HOVER, hover_t * (1.0 - selected_t));
     let fill = theme::mix(fill, theme::CARD_SELECTED, selected_t);
     let hl = fx.highlight.clamp(0.0, 1.0);
@@ -6319,20 +6406,20 @@ fn report_drawer_item(
     } else {
         fill
     };
+    // 按住卡片本體時輕微加深回饋（沿用按鈕 60ms 曲線，並受「介面動畫」開關控制）。
+    let fill = theme::mix(fill, theme::DETAIL, 0.28 * press_t);
     painter.rect_filled(rect, radius, fill);
     // 平時無描邊（靠底色深淺區分），選取時淡入藍色外框、重播中閃黃框；新報告淡入暖黃內框。
+    // 外框寬度固定 1.5px 只過渡顏色，避免切換選取時邊框一邊變色一邊變粗。
     let idle_border = Color32::TRANSPARENT;
     let border = if replaying {
         if (now / 700).is_multiple_of(2) {
             Stroke::new(1.5, theme::EEW_WARN)
         } else {
-            Stroke::new(1.0, idle_border)
+            Stroke::new(1.5, idle_border)
         }
     } else {
-        Stroke::new(
-            1.0 + 0.5 * selected_t,
-            theme::mix(idle_border, theme::WAVE_P, selected_t),
-        )
+        Stroke::new(1.5, theme::mix(idle_border, theme::WAVE_P, selected_t))
     };
     let border = if hl > 0.0 && !replaying {
         Stroke::new(
@@ -6429,10 +6516,16 @@ fn report_drawer_item(
     );
 
     // 第二行：左邊規模 M 與深度，依序排開。
+    // 有編號（顯著有感）報告的規模用 TREM-Lite `--warning` 暖黃色，無編號維持白色。
+    let mag_color = if is_numbered_report(&item.id) {
+        theme::WARNING
+    } else {
+        theme::TEXT
+    };
     let mag_font = theme::bold(mag_size);
     let mag_text = format!("M{:.1}", item.mag);
     let mag_w = painter
-        .layout_no_wrap(mag_text.clone(), mag_font.clone(), theme::TEXT)
+        .layout_no_wrap(mag_text.clone(), mag_font.clone(), mag_color)
         .size()
         .x;
     painter.text(
@@ -6440,7 +6533,7 @@ fn report_drawer_item(
         Align2::LEFT_CENTER,
         mag_text,
         mag_font,
-        theme::TEXT,
+        mag_color,
     );
 
     let depth_gap = if featured { 12.0 } else { 10.0 };
@@ -6500,12 +6593,7 @@ fn report_drawer_item(
                     );
                     (hover, press, resp.clicked())
                 });
-            let btn_fill = theme::mix(
-                theme::SURFACE,
-                theme::SURFACE.linear_multiply(1.25),
-                btn_hover,
-            );
-            let btn_fill = theme::mix(btn_fill, theme::SURFACE.linear_multiply(0.75), btn_press);
+            let btn_fill = surface_button_fill(btn_hover, btn_press);
             painter.rect_filled(btn_rect, CornerRadius::same(6), btn_fill);
             painter.text(
                 btn_rect.center(),
@@ -7583,5 +7671,39 @@ mod tests {
         assert!(close.right() < rect.right());
         assert!(close.top() > rect.top());
         assert!(close.bottom() < rect.center().y);
+    }
+
+    #[test]
+    fn numbered_report_rule_matches_trem_lite() {
+        // 真實 API 樣本：115084 是當年第 84 號顯著地震；115000 是小區域（無編號）報告。
+        assert!(is_numbered_report("115084-2026-1231-054119"));
+        assert!(!is_numbered_report("115000-2026-1231-222807"));
+        // 序號 001／010／100 都不含連續三個零，不可誤判成無編號。
+        assert!(is_numbered_report("115001-2026-0102-030405"));
+        assert!(is_numbered_report("115010-2026-0102-030405"));
+        assert!(is_numbered_report("115100-2026-0102-030405"));
+        // 沒有年份分隔字元時只看第一段；空字串或空頭部不算有編號。
+        assert!(is_numbered_report("115012"));
+        assert!(!is_numbered_report("115000"));
+        assert!(!is_numbered_report(""));
+        assert!(!is_numbered_report("-2026-1231-054119"));
+    }
+
+    #[test]
+    fn surface_button_fill_hover_brightens_and_press_darkens() {
+        let rest = surface_button_fill(0.0, 0.0);
+        assert_eq!(rest, theme::SURFACE);
+        let hovered = surface_button_fill(1.0, 0.0);
+        assert!(hovered.r() > rest.r() && hovered.g() > rest.g() && hovered.b() > rest.b());
+        let pressed_from_rest = surface_button_fill(0.0, 1.0);
+        assert!(
+            pressed_from_rest.r() < rest.r()
+                && pressed_from_rest.g() < rest.g()
+                && pressed_from_rest.b() < rest.b()
+        );
+        let pressed_from_hover = surface_button_fill(1.0, 1.0);
+        assert!(pressed_from_hover.r() < hovered.r());
+        let half_hover = surface_button_fill(0.5, 0.0);
+        assert!(half_hover.r() > rest.r() && half_hover.r() < hovered.r());
     }
 }
