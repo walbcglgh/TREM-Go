@@ -7346,19 +7346,20 @@ mod tests {
         assert_close(h.strength("c", 20_000 + REPORT_HIGHLIGHT_MS, true), 0.0);
 
         // 後續清單：新的且 < 48h 才高亮；超過 48h 的清單列只登記不高亮。
-        let old_time = 50_000 - REPORT_FRESH_MS - 1;
+        let base: u64 = 1_700_000_000_000;
+        let old_time = base - REPORT_FRESH_MS - 1;
         h.apply_list(
             &[
-                list_row("d", 50_000),
+                list_row("d", base),
                 list_row("stale", old_time),
                 list_row("a", 8_000),
             ],
-            50_000,
+            base,
             true,
         );
-        assert!(h.strength("d", 50_120, true) > 0.8);
-        assert_eq!(h.strength("stale", 50_120, true), 0.0);
-        assert_eq!(h.strength("a", 50_120, true), 0.0);
+        assert!(h.strength("d", base + 120, true) > 0.8);
+        assert_eq!(h.strength("stale", base + 120, true), 0.0);
+        assert_eq!(h.strength("a", base + 120, true), 0.0);
         assert!(h.seen.contains("stale"));
     }
 
