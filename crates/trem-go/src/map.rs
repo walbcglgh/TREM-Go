@@ -1089,8 +1089,8 @@ mod tests {
         let view = MapView::taiwan();
         let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
         let county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
-        let mut town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
-        let mut town_strokes = vec![theme::TOWN_OUTLINE; map.towns.districts.len()];
+        let town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
+        let town_strokes = vec![theme::TOWN_OUTLINE; map.towns.districts.len()];
         let mut style = MapStyle {
             county_colors: &county_colors,
             town_colors: &town_colors,
@@ -1101,10 +1101,9 @@ mod tests {
         };
         map.update_cache(view, rect, 1.0, 0, &style);
 
-        // 只改 revision 與鄉鎮填色（例如 RTS 或震度色）：描邊 Arc 必須完全不變。
+        // 只改 revision（例如 RTS 或震度覆蓋到期）：描邊 Arc 必須完全不變，填色重建。
         let fills_before = map.fills.clone();
         let strokes_before = map.strokes.clone();
-        town_colors[0] = theme::INTENSITY[4];
         map.update_cache(view, rect, 1.0, 1, &style);
         assert_mesh_arc_eq(&strokes_before, &map.strokes, true, "只改填色");
         assert_mesh_arc_eq(&fills_before, &map.fills, false, "只改填色");
@@ -1119,7 +1118,9 @@ mod tests {
 
         // 鄉鎮邊框色內容微調（某鄉鎮變白框）：描邊重建。
         let strokes_before = map.strokes.clone();
-        town_strokes[3] = theme::TEXT;
+        let mut town_strokes_white = town_strokes.clone();
+        town_strokes_white[3] = theme::TEXT;
+        style.town_strokes = Some(&town_strokes_white);
         map.update_cache(view, rect, 1.0, 1, &style);
         assert_mesh_arc_eq(&strokes_before, &map.strokes, false, "白框範圍改變");
 
