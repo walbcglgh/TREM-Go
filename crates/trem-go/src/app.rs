@@ -26,7 +26,7 @@ use egui::{
     pos2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, ScrollArea, Sense,
     Stroke, Ui, UserAttentionType, Vec2, ViewportCommand, WindowLevel,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use trem_core::client::Event;
 use trem_core::intensity::level_from_float;
@@ -70,6 +70,25 @@ const RTS_REPORT_HOLD_MS: u64 = 15_000;
 const SHAKE_OVERLAY_MS: u64 = 7_500;
 /// 震度速報的保留毫秒數（TREM-Lite `EXPIRY_TIME` 600000 ms）。
 const SHAKE_EXPIRY_MS: u64 = 600_000;
+/// RTS 觀測點不穩定：兩次觸發的最大間隔與橫幅持續時間（TREM-Lite `300000` ms）。
+const RTS_UNSTABLE_WINDOW_MS: u64 = 300_000;
+/// 錯誤通知橫幅自動消退前的停留時間。
+const NOTICE_DURATION_MS: u64 = 10_000;
+/// 警示橫幅進退場時間（150ms 過渡）。
+const BANNER_FADE_MS: u64 = 150;
+/// 警示橫幅外框尺寸與間距（對齊 wgpu native `draw_warnings` 84px 卡高、5px 間距）。
+const BANNER_H: f32 = 84.0;
+const BANNER_GAP: f32 = 5.0;
+const BANNER_W: f32 = 184.0;
+const NOTICE_W: f32 = 214.0;
+/// 新報告單次高亮時長（2.4 秒平滑淡出，不循環）。
+const REPORT_HIGHLIGHT_MS: u64 = 2_400;
+/// 新報告 48 小時內才算新鮮（TREM-Lite `FRESH_MS`，過濾定期重發舊報告）。
+const REPORT_FRESH_MS: u64 = 48 * 60 * 60 * 1_000;
+/// 已見報告 ID 記憶上限（TREM-Lite `SEEN_LIMIT`）。
+const REPORT_SEEN_LIMIT: usize = 200;
+/// 震度方塊單次脈動時長（與預警／震度速報音效同步）。
+const INTENSITY_PULSE_MS: u64 = 650;
 
 // 設定視窗沿用主畫面的平面灰階色票（`theme`）：左側選單 `BACKGROUND`、內容底色 `PANEL`、
 // 分組卡片 `CARD`、下拉欄位與級聯清單 `BACKGROUND`、彈出選單與工具提示 `SURFACE`。
@@ -416,6 +435,13 @@ pub struct TremGo {
     /// 是否已經依實際視窗大小調整過預設視角。
     fitted: bool,
     notice: Option<String>,
+    /// 錯誤通知產生的本機時間（毫秒）與文字快取（關閉／到期後供退場淡出使用）。
+    notice_since_ms: u64,
+    notice_text_cache: String,
+    /// 右上警示橫幅的進退場狀態（網路異常、觀測點不穩定、錯誤通知）。
+    banner_net: BannerSlot,
+    banner_unstable: BannerSlot,
+    banner_notice: BannerSlot,
     /// 是否已經試過建立系統匣圖示。
     tray_checked: bool,
     /// 系統匣圖示（建立失敗就沒有）。
@@ -450,6 +476,15 @@ pub struct TremGo {
     last_rts_alert_ms: u64,
     /// 上一幀是否處於 RTS 觸發狀態（偵測剛開始觸發的瞬間）。
     rts_was_alert: bool,
+    /// 最近一次 RTS 觀測點不穩定事件的時間（串流／重播毫秒，TREM-Lite `cache.unstable`）。
+    rts_unstable_ms: u64,
+    /// EEW 標題底色平滑過渡。
+    header_fill: ColorTransition,
+    /// 最近一次預警／震度速報更新音效的本機時間（毫秒），驅動震度方塊單次脈動。
+    eew_pulse_ms: u64,
+    shake_pulse_ms: u64,
+    /// 新報告單次高亮與卡片插入展開狀態。
+    report_highlights: ReportHighlights,
     /// 由登入啟動項目進入且需先隱藏主視窗。
     initial_hidden_pending: bool,
     /// 手動選了報告上圖但明細還沒回來 —— 明細到後再補一次包含鄉鎮點的對焦。
@@ -497,6 +532,13 @@ impl TremGo {
             move || wake.request_repaint()
         });
 
+        let notice_since_ms = if notice.is_some() {
+            clock::now_millis()
+        } else {
+            0
+        };
+        let notice_text_cache = notice.clone().unwrap_or_default();
+
         Ok(Self {
             ctx: ctx.clone(),
             map,
@@ -528,6 +570,11 @@ impl TremGo {
             revision: 0,
             fitted: false,
             notice,
+            notice_since_ms,
+            notice_text_cache,
+            banner_net: BannerSlot::default(),
+            banner_unstable: BannerSlot::default(),
+            banner_notice: BannerSlot::default(),
             tray_checked: false,
             tray: None,
             window_visible: true,
@@ -545,6 +592,11 @@ impl TremGo {
             focusing_event: false,
             last_rts_alert_ms: 0,
             rts_was_alert: false,
+            rts_unstable_ms: 0,
+            header_fill: ColorTransition::new(theme::SURFACE),
+            eew_pulse_ms: 0,
+            shake_pulse_ms: 0,
+            report_highlights: ReportHighlights::default(),
             initial_hidden_pending: initial_hidden,
             report_fit_pending: false,
             requested_reports: HashMap::new(),
@@ -873,7 +925,7 @@ impl TremGo {
                     self.revision += 1;
                 }
                 FeedMessage::Failed { what, reason } => {
-                    self.notice = Some(format!("{what}載入失敗：{reason}"));
+                    self.set_notice(format!("{what}載入失敗：{reason}"));
                 }
                 FeedMessage::Event(event) => {
                     self.last_event_ms = clock::now_millis();
@@ -929,7 +981,18 @@ impl TremGo {
     /// `eq.report.v1` 即時推送的報告可能還沒入庫，接著抓回來的清單不含它；
     /// 直接覆蓋會讓剛出現的新報告消失，所以把較新的既有列合併保留。
     fn merge_reports(&mut self, list: Vec<ReportListItem>) {
+        self.report_highlights.apply_list(
+            &list,
+            clock::now_millis(),
+            self.config.behavior.animations && self.replay.is_none(),
+        );
         self.reports = merge_report_rows(list, &self.reports);
+    }
+
+    /// 顯示錯誤通知橫幅並記錄起始時間（10 秒後自動淡出，也可手動關閉）。
+    fn set_notice(&mut self, text: String) {
+        self.notice_since_ms = clock::now_millis();
+        self.notice = Some(text);
     }
 
     /// 目前的時間（毫秒）—— 重播時是重播時鐘，否則就是本機時鐘。
@@ -959,6 +1022,7 @@ impl TremGo {
         self.shake = Some(report);
         // 每次新報數都重新起算 7.5 秒的地圖覆蓋（TREM-Lite 每次收到速報都重設計時器）。
         self.shake_shown_ms = clock::now_millis();
+        self.shake_pulse_ms = clock::now_millis();
         self.revision += 1;
         // TREM-Lite IntensityRelease 與 IntensityUpdate 都播 INTENSITY。
         self.play_clip(Clip::Intensity);
@@ -1002,6 +1066,11 @@ impl TremGo {
         self.connection = Connection::Connecting;
         self.last_rts_alert_ms = 0;
         self.rts_was_alert = false;
+        self.rts_unstable_ms = 0;
+        self.header_fill = ColorTransition::new(theme::SURFACE);
+        self.eew_pulse_ms = 0;
+        self.shake_pulse_ms = 0;
+        self.report_highlights.clear_active();
         self.focus_event_key.clear();
         self.focus_target = None;
         self.revision += 1;
@@ -1277,8 +1346,17 @@ impl TremGo {
                     });
                     self.bring_window_forward(critical);
                 }
+                let rts_now_ms = self.now_ms();
+                if let Some(unstable_ms) = update_rts_unstable(
+                    self.last_rts_alert_ms,
+                    self.rts_was_alert,
+                    alert,
+                    rts_now_ms,
+                ) {
+                    self.rts_unstable_ms = unstable_ms;
+                }
                 if alert {
-                    self.last_rts_alert_ms = self.now_ms();
+                    self.last_rts_alert_ms = rts_now_ms;
                     if !self.rts_was_alert {
                         self.focus_event_key.clear();
                     }
@@ -1310,47 +1388,61 @@ impl TremGo {
                 Ok(report) => self.apply_shake(report),
                 Err(error) => log::warn!("震度速報解析失敗：{error}"),
             },
-            Event::Report(message) => match serde_json::from_value::<Report>(message.data) {
-                Ok(report) => {
-                    let is_new = !self.reports.iter().any(|item| item.id == report.id);
-                    let row = ReportListItem {
-                        id: report.id.clone(),
-                        lat: report.lat,
-                        lon: report.lon,
-                        depth: report.depth,
-                        loc: report.loc.clone(),
-                        mag: report.mag,
-                        time: report.time,
-                        int: report.list.values().map(|city| city.int).max(),
-                        trem: report.trem,
-                        md5: None,
-                    };
-                    if let Some(existing) = self.reports.iter_mut().find(|item| item.id == row.id) {
-                        *existing = row;
-                    } else {
-                        self.reports.push(row);
-                    }
-                    self.reports.sort_by_key(|a| std::cmp::Reverse(a.time));
-                    self.cache_report_detail(report);
-                    if is_new {
-                        self.play_clip(Clip::Report);
-                        self.focused_report = None;
-                        if self.replay.is_none() && self.config.behavior.focus_window_when_report {
-                            self.bring_window_forward(false);
+            Event::Report(message) => {
+                let reason = message.reason;
+                match serde_json::from_value::<Report>(message.data) {
+                    Ok(report) => {
+                        let is_new = !self.reports.iter().any(|item| item.id == report.id);
+                        let row = ReportListItem {
+                            id: report.id.clone(),
+                            lat: report.lat,
+                            lon: report.lon,
+                            depth: report.depth,
+                            loc: report.loc.clone(),
+                            mag: report.mag,
+                            time: report.time,
+                            int: report.list.values().map(|city| city.int).max(),
+                            trem: report.trem,
+                            md5: None,
+                        };
+                        if let Some(existing) =
+                            self.reports.iter_mut().find(|item| item.id == row.id)
+                        {
+                            *existing = row;
+                        } else {
+                            self.reports.push(row);
                         }
+                        self.reports.sort_by_key(|a| std::cmp::Reverse(a.time));
+                        self.report_highlights.apply_stream(
+                            &report.id,
+                            report.time,
+                            reason,
+                            clock::now_millis(),
+                            self.config.behavior.animations && self.replay.is_none(),
+                        );
+                        self.cache_report_detail(report);
+                        if is_new {
+                            self.play_clip(Clip::Report);
+                            self.focused_report = None;
+                            if self.replay.is_none()
+                                && self.config.behavior.focus_window_when_report
+                            {
+                                self.bring_window_forward(false);
+                            }
+                        }
+                        self.revision += 1;
                     }
-                    self.revision += 1;
+                    Err(error) => log::warn!("地震報告解析失敗：{error}"),
                 }
-                Err(error) => log::warn!("地震報告解析失敗：{error}"),
-            },
+            }
             Event::Info(_) | Event::Ping(_) => {}
             Event::Unknown(_) => {}
             Event::Unsubscribed { reason, .. } => {
-                self.notice = Some(format!("即時資料訂閱被拒：{reason}"));
+                self.set_notice(format!("即時資料訂閱被拒：{reason}"));
             }
-            Event::Close(reason) => self.notice = Some(format!("伺服器關閉連線：{reason}")),
+            Event::Close(reason) => self.set_notice(format!("伺服器關閉連線：{reason}")),
             Event::Bad { event, error } => {
-                self.notice = Some(format!("事件 {event} 解析失敗：{error}"));
+                self.set_notice(format!("事件 {event} 解析失敗：{error}"));
             }
         }
     }
@@ -1365,6 +1457,7 @@ impl TremGo {
         for signal in signals {
             match signal {
                 Signal::Release { id, status } => {
+                    self.eew_pulse_ms = clock::now_millis();
                     if self.config.behavior.flash_window_when_eew && !replaying {
                         self.ctx
                             .send_viewport_cmd(ViewportCommand::RequestUserAttention(
@@ -1400,6 +1493,9 @@ impl TremGo {
                 Signal::Update {
                     status, escalated, ..
                 } => {
+                    if status != Status::Cancel {
+                        self.eew_pulse_ms = clock::now_millis();
+                    }
                     if self.config.behavior.flash_window_when_eew && !replaying {
                         self.ctx
                             .send_viewport_cmd(ViewportCommand::RequestUserAttention(
@@ -1941,9 +2037,23 @@ impl TremGo {
     /// EEW 資訊卡 —— 版面對齊舊版 `HomeView.vue` 的 `.home-info-box`。
     ///
     /// 沒有生效中的預警時不畫整張卡片，只留一行狀態文字，讓右欄頂端保持安靜。
-    fn eew_card(&self, ui: &mut Ui, obs_list_h: f32) {
+    fn eew_card(&mut self, ui: &mut Ui, obs_list_h: f32) {
         let width = ui.available_width();
-        if self.board.current(self.now_ms()).is_none() {
+        let now = self.now_ms();
+        let wall_now = clock::now_millis();
+        let anim_on = UI_ANIMATIONS.load(Ordering::Relaxed);
+        let target_fill = match self.board.current(now) {
+            Some(eew) => match eew.status {
+                Status::Warn => theme::EEW_WARN,
+                Status::Alert => theme::EEW_ALERT,
+                Status::Cancel => theme::EEW_CANCEL,
+            },
+            None => theme::SURFACE,
+        };
+        if self.header_fill.update(target_fill, wall_now, anim_on) {
+            ui.ctx().request_repaint();
+        }
+        if self.board.current(now).is_none() {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(width, eew_header_height(false)), Sense::hover());
             ui.painter().text(
@@ -1984,15 +2094,17 @@ impl TremGo {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
 
-        let (fill, foreground) = match current {
+        let header_fill = self
+            .header_fill
+            .value(clock::now_millis(), UI_ANIMATIONS.load(Ordering::Relaxed));
+        let foreground = match current {
             Some(eew) => match eew.status {
-                Status::Warn => (theme::EEW_WARN, theme::BLACK),
-                Status::Alert => (theme::EEW_ALERT, theme::TEXT),
-                Status::Cancel => (theme::EEW_CANCEL, theme::TEXT),
+                Status::Warn => theme::BLACK,
+                Status::Alert | Status::Cancel => theme::TEXT,
             },
-            None => (theme::SURFACE, theme::TEXT),
+            None => theme::TEXT,
         };
-        painter.rect_filled(rect, theme::RADIUS_BOX, fill);
+        painter.rect_filled(rect, theme::RADIUS_BOX, header_fill);
 
         let title_y = rect.min.y + pad + title_height / 2.0;
         let title_left = rect.min.x + pad + 8.0;
@@ -2060,8 +2172,29 @@ impl TremGo {
         } else {
             Some(eew.max.min(9))
         };
-        let fill = theme::INTENSITY[level.unwrap_or(0) as usize];
+        let base_fill = theme::INTENSITY[level.unwrap_or(0) as usize];
+        let anim_on = UI_ANIMATIONS.load(Ordering::Relaxed);
+        let (lift, ring_alpha, expand) = if anim_on && self.eew_pulse_ms != 0 {
+            let elapsed = clock::now_millis().saturating_sub(self.eew_pulse_ms);
+            if elapsed < INTENSITY_PULSE_MS {
+                painter.ctx().request_repaint();
+                intensity_pulse(elapsed)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let fill = theme::mix(base_fill, theme::TEXT, lift);
         painter.rect_filled(box_rect, theme::RADIUS_INTENSITY_BOX, fill);
+        if ring_alpha > 0.001 {
+            painter.rect_stroke(
+                box_rect.expand(expand),
+                CornerRadius::same((12.0 + expand).round() as u8),
+                Stroke::new(2.0, theme::fade(theme::TEXT, ring_alpha)),
+                egui::StrokeKind::Outside,
+            );
+        }
         let label = level.map(theme::intensity_label).unwrap_or("?");
         let color = level
             .map(theme::intensity_text_color)
@@ -2198,6 +2331,8 @@ impl TremGo {
 
         let mut toggle = false;
         let mut action: Option<(String, ReportRowAction)> = None;
+        let wall_now_ms = clock::now_millis();
+        let report_anim_on = self.config.behavior.animations && self.replay.is_none();
 
         egui::Area::new(egui::Id::unique("right-islands"))
             .order(egui::Order::Foreground)
@@ -2364,6 +2499,21 @@ impl TremGo {
                     })
                     .take(60)
                     .collect();
+                let card_fx: Vec<ReportCardFx> = items
+                    .iter()
+                    .map(|item| ReportCardFx {
+                        highlight: self.report_highlights.strength(
+                            &item.id,
+                            wall_now_ms,
+                            report_anim_on,
+                        ),
+                        appear: self.report_highlights.insert_progress(
+                            &item.id,
+                            wall_now_ms,
+                            report_anim_on,
+                        ),
+                    })
+                    .collect();
 
                 {
                     let mut body_ui = col.new_child(
@@ -2415,8 +2565,9 @@ impl TremGo {
                                     let selected =
                                         self.selected_report.as_deref() == Some(item.id.as_str());
                                     let featured = index == 0 && self.shake.is_none();
+                                    let fx = card_fx.get(index).copied().unwrap_or_default();
                                     if let Some(kind) = report_drawer_item(
-                                        ui, item, featured, selected, replaying, now,
+                                        ui, item, featured, selected, replaying, now, fx,
                                     ) {
                                         action = Some((item.id.clone(), kind));
                                     }
@@ -2441,6 +2592,7 @@ impl TremGo {
                                 break;
                             }
                             used_h = next_h;
+                            let fx = card_fx.get(index).copied().unwrap_or_default();
                             if let Some(kind) = report_drawer_item(
                                 &mut body_ui,
                                 item,
@@ -2448,6 +2600,7 @@ impl TremGo {
                                 selected,
                                 replaying,
                                 now,
+                                fx,
                             ) {
                                 action = Some((item.id.clone(), kind));
                             }
@@ -2686,11 +2839,30 @@ impl TremGo {
             ui.horizontal(|ui| {
                 let level = shake.max.min(9);
                 let (badge, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter().rect_filled(
-                    badge,
-                    theme::RADIUS_BADGE,
-                    theme::INTENSITY[level as usize],
-                );
+                let base_fill = theme::INTENSITY[level as usize];
+                let anim_on = UI_ANIMATIONS.load(Ordering::Relaxed);
+                let (lift, ring_alpha, expand) = if anim_on && self.shake_pulse_ms != 0 {
+                    let elapsed = clock::now_millis().saturating_sub(self.shake_pulse_ms);
+                    if elapsed < INTENSITY_PULSE_MS {
+                        ui.ctx().request_repaint();
+                        intensity_pulse(elapsed)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let badge_fill = theme::mix(base_fill, theme::TEXT, lift);
+                ui.painter()
+                    .rect_filled(badge, theme::RADIUS_BADGE, badge_fill);
+                if ring_alpha > 0.001 {
+                    ui.painter().rect_stroke(
+                        badge.expand(expand),
+                        CornerRadius::same((10.0 + expand).round() as u8),
+                        Stroke::new(2.0, theme::fade(theme::TEXT, ring_alpha)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 ui.painter().text(
                     badge.center(),
                     Align2::CENTER_CENTER,
@@ -3140,15 +3312,21 @@ impl TremGo {
                     scale_changed = true;
                 }
             });
-            settings_row_split(ui, true, "介面動畫", None, |ui| {
-                if setting_switch(
-                    ui,
-                    "behavior.animations",
-                    &mut self.config.behavior.animations,
-                ) {
-                    anim_changed = true;
-                }
-            });
+            settings_row_split(
+                ui,
+                true,
+                "介面動畫",
+                Some("卡片過渡、新報告高亮、震度脈動與橫幅進退場；關閉後直接切換"),
+                |ui| {
+                    if setting_switch(
+                        ui,
+                        "behavior.animations",
+                        &mut self.config.behavior.animations,
+                    ) {
+                        anim_changed = true;
+                    }
+                },
+            );
         });
         if scale_changed || anim_changed {
             changes.save = true;
@@ -4182,26 +4360,164 @@ impl TremGo {
             });
     }
 
-    /// 畫面上方的錯誤提示。
-    fn notice_bar(&self, ctx: &egui::Context) {
-        let Some(notice) = &self.notice else {
+    /// 右上警示橫幅（對齊 TREM-Lite `WarningBanners` 的語意與版面）：
+    /// 網路異常（即時串流重連中）、觀測點不穩定（5 分鐘內再次觸發）與錯誤通知（10 秒自動消退、可關閉）。
+    /// 進退場以槽位高度平滑展收（150ms），下方橫幅同步滑動不跳位；退場完畢即完全不繪製。
+    fn warning_banners(&mut self, ctx: &egui::Context) {
+        let now_ms = clock::now_millis();
+        let enabled = self.config.behavior.animations;
+        if self.notice.is_some()
+            && now_ms.saturating_sub(self.notice_since_ms) >= NOTICE_DURATION_MS
+        {
+            self.notice = None;
+        }
+        if let Some(text) = self.notice.as_ref() {
+            self.notice_text_cache = text.clone();
+        }
+
+        let net_error =
+            self.replay.is_none() && matches!(self.connection, Connection::Reconnecting { .. });
+        let unstable = rts_unstable_active(self.rts_unstable_ms, self.now_ms());
+
+        self.banner_net.update(net_error, now_ms, enabled);
+        self.banner_unstable.update(unstable, now_ms, enabled);
+        self.banner_notice
+            .update(self.notice.is_some(), now_ms, enabled);
+
+        let animating = self.banner_net.is_animating(now_ms, enabled)
+            || self.banner_unstable.is_animating(now_ms, enabled)
+            || self.banner_notice.is_animating(now_ms, enabled);
+        if animating {
+            ctx.request_repaint();
+        } else if self.notice.is_some() {
+            let remaining = NOTICE_DURATION_MS
+                .saturating_sub(now_ms.saturating_sub(self.notice_since_ms))
+                .max(1);
+            ctx.request_repaint_after(std::time::Duration::from_millis(remaining));
+        }
+
+        let p_net = self.banner_net.progress(now_ms, enabled);
+        let p_unstable = self.banner_unstable.progress(now_ms, enabled);
+        let p_notice = self.banner_notice.progress(now_ms, enabled);
+        if p_net <= 0.001 && p_unstable <= 0.001 && p_notice <= 0.001 {
             return;
-        };
-        egui::Area::new(egui::Id::unique("notice"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, EDGE))
+        }
+
+        let screen = ctx.content_rect();
+        let right_edge = screen.max.x - EDGE - REPORT_DRAWER_WIDTH - 10.0;
+        let area_left = (right_edge - 240.0).max(screen.min.x);
+        let area_w = (right_edge - area_left).max(1.0);
+        let notice_text = self.notice_text_cache.clone();
+        let mut close_notice = false;
+
+        egui::Area::new(egui::Id::unique("warning-banners"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(area_left, 30.0))
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::ALERT.linear_multiply(0.85))
-                    .corner_radius(theme::RADIUS_CONTROL)
-                    .inner_margin(egui::Margin::symmetric(16, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(notice.as_str())
-                                .font(theme::body(13.0))
-                                .color(theme::TEXT),
-                        );
-                    });
+                let slot_h = |p: f32| (BANNER_H + BANNER_GAP) * p.clamp(0.0, 1.0);
+                let total_h = slot_h(p_net) + slot_h(p_unstable) + slot_h(p_notice);
+                let _ = ui.allocate_exact_size(
+                    Vec2::new(area_w, total_h.max(1.0) + 20.0),
+                    Sense::hover(),
+                );
+                let mut y_cursor = 30.0;
+
+                if p_net > 0.001 {
+                    let clip = Rect::from_min_max(
+                        pos2(right_edge - BANNER_W - 2.0, y_cursor),
+                        pos2(right_edge + 2.0, y_cursor + BANNER_H * p_net),
+                    );
+                    let full_rect = Rect::from_min_size(
+                        pos2(right_edge - BANNER_W, y_cursor),
+                        Vec2::new(BANNER_W, BANNER_H),
+                    );
+                    paint_banner(
+                        &ui.painter().with_clip_rect(clip),
+                        full_rect,
+                        &BannerSpec {
+                            icon: BannerIcon::WifiOff,
+                            accent: theme::DANGER,
+                            title: "網路異常",
+                            body: BannerBody::Lines(["網路連線異常", "請待稍後重試"]),
+                            closable: false,
+                        },
+                        false,
+                    );
+                    y_cursor += slot_h(p_net);
+                }
+
+                if p_unstable > 0.001 {
+                    let clip = Rect::from_min_max(
+                        pos2(right_edge - BANNER_W - 2.0, y_cursor),
+                        pos2(right_edge + 2.0, y_cursor + BANNER_H * p_unstable),
+                    );
+                    let full_rect = Rect::from_min_size(
+                        pos2(right_edge - BANNER_W, y_cursor),
+                        Vec2::new(BANNER_W, BANNER_H),
+                    );
+                    paint_banner(
+                        &ui.painter().with_clip_rect(clip),
+                        full_rect,
+                        &BannerSpec {
+                            icon: BannerIcon::AlertTriangle,
+                            accent: theme::EEW_WARN,
+                            title: "不穩定",
+                            body: BannerBody::Lines(["受地震活動的影響", "觀測點可能不穩定"]),
+                            closable: false,
+                        },
+                        false,
+                    );
+                    y_cursor += slot_h(p_unstable);
+                }
+
+                if p_notice > 0.001 {
+                    let full_rect = Rect::from_min_size(
+                        pos2(right_edge - NOTICE_W, y_cursor),
+                        Vec2::new(NOTICE_W, BANNER_H),
+                    );
+                    let clip = Rect::from_min_max(
+                        pos2(right_edge - NOTICE_W - 2.0, y_cursor),
+                        pos2(right_edge + 2.0, y_cursor + BANNER_H * p_notice),
+                    );
+                    let mut close_hot = false;
+                    if p_notice > 0.95 {
+                        let _ = ui
+                            .interact(
+                                full_rect.intersect(clip),
+                                egui::Id::new("warning-notice-body"),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(notice_text.as_str());
+                        let close_resp = ui
+                            .interact(
+                                banner_close_rect(full_rect),
+                                egui::Id::new("warning-notice-close"),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if close_resp.clicked() {
+                            close_notice = true;
+                        }
+                        close_hot = close_resp.hovered();
+                    }
+                    paint_banner(
+                        &ui.painter().with_clip_rect(clip),
+                        full_rect,
+                        &BannerSpec {
+                            icon: BannerIcon::AlertTriangle,
+                            accent: theme::DANGER,
+                            title: "錯誤通知",
+                            body: BannerBody::Wrapped(notice_text.as_str()),
+                            closable: true,
+                        },
+                        close_hot,
+                    );
+                }
             });
+
+        if close_notice {
+            self.notice = None;
+        }
     }
 
     /// 子母畫面 —— 主視窗隱藏或最小化、且有生效中的預警時顯示（舊版 `show-pip`）。
@@ -4290,6 +4606,13 @@ impl eframe::App for TremGo {
         self.update_ui_scale(ui.ctx());
         set_ui_animations(self.config.behavior.animations);
         self.pump();
+        let report_anim_on = self.config.behavior.animations && self.replay.is_none();
+        self.report_highlights
+            .prune(clock::now_millis(), report_anim_on);
+        if self.report_highlights.animating() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let now = self.now_ms();
         self.expire_shake(now);
         let signals = self.board.expire(now);
@@ -4344,7 +4667,7 @@ impl eframe::App for TremGo {
         self.show_settings(&ctx);
         self.bottom_left(&ctx);
         self.legend(&ctx);
-        self.notice_bar(&ctx);
+        self.warning_banners(&ctx);
         self.town_tooltip(&ctx);
         self.show_pip();
         self.check_update_restart();
@@ -5083,6 +5406,73 @@ fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     painter.circle_stroke(center, 3.0, stroke);
 }
 
+/// 畫一段圓弧（角度制，0 度朝右、順時針為正）。
+fn paint_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_deg: f32,
+    end_deg: f32,
+    stroke: Stroke,
+) {
+    let steps = ((end_deg - start_deg).abs() * radius / 12.0)
+        .ceil()
+        .max(8.0) as usize;
+    let mut points = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let deg = start_deg + (end_deg - start_deg) * t;
+        let a = deg.to_radians();
+        points.push(pos2(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(points, stroke));
+}
+
+/// Wi-Fi 斷線圖示（對齊 TREM-Lite `WifiOff` 的弧線與斜線，改為粗線向量筆觸）。
+fn paint_wifi_off_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let origin = pos2(center.x, center.y + 6.5);
+    let arc_stroke = Stroke::new(1.8, color);
+    painter.circle_filled(origin, 1.5, color);
+    paint_arc(painter, origin, 5.2, -118.0, -96.0, arc_stroke);
+    paint_arc(painter, origin, 5.2, -84.0, -62.0, arc_stroke);
+    paint_arc(painter, origin, 9.5, -132.0, -104.0, arc_stroke);
+    paint_arc(painter, origin, 9.5, -76.0, -48.0, arc_stroke);
+    paint_arc(painter, origin, 13.5, -140.0, -110.0, arc_stroke);
+    paint_arc(painter, origin, 13.5, -70.0, -40.0, arc_stroke);
+    painter.line_segment(
+        [
+            pos2(center.x - 8.5, center.y - 8.5),
+            pos2(center.x + 8.5, center.y + 8.5),
+        ],
+        Stroke::new(2.0, color),
+    );
+}
+
+/// 三角形驚嘆號圖示（對齊 TREM-Lite `AlertTriangle`）。
+fn paint_alert_triangle_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.9, color);
+    let top = pos2(center.x, center.y - 9.5);
+    let right = pos2(center.x + 10.0, center.y + 8.0);
+    let left = pos2(center.x - 10.0, center.y + 8.0);
+    painter.line_segment([top, right], stroke);
+    painter.line_segment([right, left], stroke);
+    painter.line_segment([left, top], stroke);
+    for vertex in [top, right, left] {
+        painter.circle_filled(vertex, 0.95, color);
+    }
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - 3.2),
+            pos2(center.x, center.y + 1.8),
+        ],
+        stroke,
+    );
+    painter.circle_filled(pos2(center.x, center.y + 5.0), 1.05, color);
+}
+
 /// 依比例擴張 `bounds`；單點或很小的範圍至少給約 130 公里的可見範圍。
 fn expand_bounds(bounds: Rect, pad: f32) -> Rect {
     let min_side = 1.2;
@@ -5807,6 +6197,7 @@ fn report_drawer_item(
     selected: bool,
     replaying: bool,
     now: u64,
+    fx: ReportCardFx,
 ) -> Option<ReportRowAction> {
     let level = item.int.or(item.trem).unwrap_or(0).min(9);
     let width = ui.available_width();
@@ -5815,32 +6206,41 @@ fn report_drawer_item(
     } else {
         REPORT_CARD_STD_H
     };
-    let footer_h = if selected { REPORT_CARD_FOOTER_H } else { 0.0 };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, body_h + footer_h), Sense::hover());
-    // 以報告 ID 當互動識別：清單因新報告插入而位移時，選取動畫仍跟著同一張卡。
+    // 選取動作列高度與新卡展開高度在 150ms 內平滑變化；由佈局游標自然推擠下方卡片，
+    // 任何時刻卡片之間都保持固定間距、絕不重疊。
     let card_id = ui.make_persistent_id(("report-card", &item.id));
+    let footer_open = anim_bool(ui.ctx(), card_id.with("footer"), selected, theme::ANIM_CARD);
+    let appear = fx.appear.clamp(0.0, 1.0);
+    let alloc_h = (body_h * appear + REPORT_CARD_FOOTER_H * footer_open).max(0.5);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, alloc_h), Sense::hover());
     let response = ui
         .interact(rect, card_id, Sense::click())
         .on_hover_text(item.loc.as_str());
-    let body = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + body_h));
+    let body = Rect::from_min_size(rect.min, Vec2::new(width, body_h));
     let painter = ui.painter().with_clip_rect(rect);
     let radius = CornerRadius::same(10);
     let selected_t = anim_bool(
         ui.ctx(),
         card_id.with("selected"),
         selected,
-        theme::ANIM_TOGGLE,
+        theme::ANIM_CARD,
     );
     let hover_t = anim_bool(
         ui.ctx(),
         card_id.with("hover"),
         response.hovered(),
-        theme::ANIM_HOVER,
+        theme::ANIM_CARD,
     );
     let fill = theme::mix(theme::CARD, theme::CARD_HOVER, hover_t * (1.0 - selected_t));
     let fill = theme::mix(fill, theme::CARD_SELECTED, selected_t);
+    let hl = fx.highlight.clamp(0.0, 1.0);
+    let fill = if hl > 0.0 {
+        theme::mix(fill, theme::EEW_WARN, 0.13 * hl)
+    } else {
+        fill
+    };
     painter.rect_filled(rect, radius, fill);
-    // 平時無描邊（靠底色深淺區分），選取時淡入藍色外框、重播中閃黃框。
+    // 平時無描邊（靠底色深淺區分），選取時淡入藍色外框、重播中閃黃框；新報告淡入暖黃內框。
     let idle_border = Color32::TRANSPARENT;
     let border = if replaying {
         if (now / 700).is_multiple_of(2) {
@@ -5853,6 +6253,14 @@ fn report_drawer_item(
             1.0 + 0.5 * selected_t,
             theme::mix(idle_border, theme::WAVE_P, selected_t),
         )
+    };
+    let border = if hl > 0.0 && !replaying {
+        Stroke::new(
+            border.width.max(1.5),
+            theme::mix(border.color, theme::EEW_WARN, (0.85 * hl).clamp(0.0, 1.0)),
+        )
+    } else {
+        border
     };
     painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
 
@@ -5973,7 +6381,7 @@ fn report_drawer_item(
     );
 
     let mut action: Option<ReportRowAction> = None;
-    if selected {
+    if selected && footer_open > 0.01 {
         painter.hline(
             (body.min.x + 1.0)..=(body.max.x - 1.0),
             body.max.y,
@@ -5991,18 +6399,27 @@ fn report_drawer_item(
         let pad = 12.0;
         let total_w = (body.width() - pad * 2.0).max(0.0);
         let btn_w = ((total_w - gap) / 2.0).max(0.0);
-        let y = body.max.y + (footer_h - btn_h) * 0.5;
+        let y = body.max.y + (REPORT_CARD_FOOTER_H - btn_h) * 0.5;
         for (index, (label, kind)) in labels.iter().enumerate() {
             let x = body.min.x + pad + index as f32 * (btn_w + gap);
             let btn_rect = Rect::from_min_size(pos2(x, y), Vec2::new(btn_w, btn_h));
             let btn_id = ui.make_persistent_id(("report-action", &item.id, index));
-            let btn_resp = ui.interact(btn_rect, btn_id, Sense::click());
-            let (btn_hover, btn_press) = press_amounts(
-                ui.ctx(),
-                btn_id,
-                btn_resp.hovered(),
-                btn_resp.is_pointer_button_down_on(),
-            );
+            // 動作列完全展開後才開放點擊，避免過渡期點到被裁切的一半按鈕。
+            let btn_resp = if footer_open > 0.95 {
+                Some(ui.interact(btn_rect, btn_id, Sense::click()))
+            } else {
+                None
+            };
+            let (btn_hover, btn_press, clicked) =
+                btn_resp.as_ref().map_or((0.0, 0.0, false), |resp| {
+                    let (hover, press) = press_amounts(
+                        ui.ctx(),
+                        btn_id,
+                        resp.hovered(),
+                        resp.is_pointer_button_down_on(),
+                    );
+                    (hover, press, resp.clicked())
+                });
             let btn_fill = theme::mix(
                 theme::SURFACE,
                 theme::SURFACE.linear_multiply(1.25),
@@ -6017,10 +6434,12 @@ fn report_drawer_item(
                 theme::body(12.5),
                 theme::TEXT,
             );
-            if btn_resp.clicked() {
+            if clicked {
                 action = Some(*kind);
             }
-            let _ = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(resp) = btn_resp {
+                let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
         }
     }
 
@@ -6135,6 +6554,364 @@ fn shake_expired(now_ms: u64, shake_id: u64) -> bool {
 /// 震度速報的地圖覆蓋是否仍在有效期內（收到後 7.5 秒）。
 fn shake_overlay_live(real_now_ms: u64, shown_ms: u64) -> bool {
     real_now_ms.saturating_sub(shown_ms) < SHAKE_OVERLAY_MS
+}
+
+/// 時間驅動的進退場狀態（0–1 線性）：支援半途反轉連續、關閉動畫立即到終值，
+/// 不用 egui `animate_bool` 是因為它第一次見到新 id 會直接跳到終值（無法從 0 淡入）。
+#[derive(Debug, Clone, Default)]
+struct BannerSlot {
+    active: bool,
+    since_ms: u64,
+    value: f32,
+}
+
+impl BannerSlot {
+    fn update(&mut self, active: bool, now_ms: u64, enabled: bool) {
+        if !enabled {
+            self.active = active;
+            self.since_ms = now_ms;
+            self.value = if active { 1.0 } else { 0.0 };
+            return;
+        }
+        if active != self.active {
+            let prev_value = self.progress(now_ms, true);
+            self.active = active;
+            self.since_ms = now_ms;
+            self.value = prev_value;
+        }
+    }
+
+    fn progress(&self, now_ms: u64, enabled: bool) -> f32 {
+        if !enabled {
+            return if self.active { 1.0 } else { 0.0 };
+        }
+        let t =
+            (now_ms.saturating_sub(self.since_ms) as f32 / BANNER_FADE_MS as f32).clamp(0.0, 1.0);
+        if self.active {
+            self.value + (1.0 - self.value) * t
+        } else {
+            self.value * (1.0 - t)
+        }
+    }
+
+    fn is_animating(&self, now_ms: u64, enabled: bool) -> bool {
+        enabled && now_ms.saturating_sub(self.since_ms) < BANNER_FADE_MS
+    }
+}
+
+/// 顏色平滑過渡（150ms，`cubic_out`），用於預警標題底色切換。
+#[derive(Debug, Clone, Copy)]
+struct ColorTransition {
+    from: Color32,
+    to: Color32,
+    since_ms: u64,
+}
+
+impl ColorTransition {
+    fn new(initial: Color32) -> Self {
+        Self {
+            from: initial,
+            to: initial,
+            since_ms: 0,
+        }
+    }
+
+    fn value(&self, now_ms: u64, enabled: bool) -> Color32 {
+        let elapsed = now_ms.saturating_sub(self.since_ms);
+        if !enabled || elapsed >= BANNER_FADE_MS {
+            self.to
+        } else {
+            let t = (elapsed as f32 / BANNER_FADE_MS as f32).clamp(0.0, 1.0);
+            theme::mix(self.from, self.to, egui::emath::easing::cubic_out(t))
+        }
+    }
+
+    /// 更新目標色，回傳是否仍在過渡期（需要繼續排程重繪）。
+    fn update(&mut self, target: Color32, now_ms: u64, enabled: bool) -> bool {
+        if !enabled {
+            self.from = target;
+            self.to = target;
+            self.since_ms = now_ms.saturating_sub(BANNER_FADE_MS);
+            return false;
+        }
+        if self.to != target {
+            self.from = self.value(now_ms, true);
+            self.to = target;
+            self.since_ms = now_ms;
+        }
+        now_ms.saturating_sub(self.since_ms) < BANNER_FADE_MS
+    }
+}
+
+/// 新報告單次高亮與卡片插入展開追蹤（語意對齊 TREM-Lite `ReportBook`）：
+/// 首份 HTTP 清單只建立基準不高亮；之後未見過且 48 小時內的報告才高亮一次；
+/// `reason == 3` 且超過 48 小時的定期維護重發直接忽略；已見 ID 上限 200。
+/// 不以 md5 判新（不同節點測站清單雜湊不同會誤判）；串流已標記的高亮不會被後到的首份清單抹掉。
+#[derive(Debug, Default)]
+struct ReportHighlights {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+    seeded: bool,
+    active: HashMap<String, u64>,
+    inserted_ms: HashMap<String, u64>,
+}
+
+impl ReportHighlights {
+    fn remember(&mut self, id: &str) {
+        if self.seen.insert(id.to_string()) {
+            self.order.push_back(id.to_string());
+            while self.order.len() > REPORT_SEEN_LIMIT {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.seen.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn apply_list(&mut self, rows: &[ReportListItem], now_ms: u64, enabled: bool) {
+        let first = !self.seeded;
+        self.seeded = true;
+        for row in rows {
+            let is_new = !self.seen.contains(&row.id);
+            self.remember(&row.id);
+            if !first && is_new && enabled {
+                if now_ms.saturating_sub(row.time) < REPORT_FRESH_MS {
+                    self.active.insert(row.id.clone(), now_ms);
+                }
+                self.inserted_ms.insert(row.id.clone(), now_ms);
+            }
+        }
+        self.prune(now_ms, enabled);
+    }
+
+    fn apply_stream(&mut self, id: &str, time: u64, reason: i32, now_ms: u64, enabled: bool) {
+        // 每月維護重發舊報告（reason 3 且超過 48 小時）不登記、不高亮。
+        if reason == 3 && now_ms.saturating_sub(time) >= REPORT_FRESH_MS {
+            self.prune(now_ms, enabled);
+            return;
+        }
+        let is_new = !self.seen.contains(id);
+        self.remember(id);
+        if is_new && enabled {
+            if now_ms.saturating_sub(time) < REPORT_FRESH_MS {
+                self.active.insert(id.to_string(), now_ms);
+            }
+            self.inserted_ms.insert(id.to_string(), now_ms);
+        }
+        self.prune(now_ms, enabled);
+    }
+
+    fn clear_active(&mut self) {
+        self.active.clear();
+        self.inserted_ms.clear();
+    }
+
+    fn prune(&mut self, now_ms: u64, enabled: bool) {
+        if !enabled {
+            self.clear_active();
+            return;
+        }
+        self.active
+            .retain(|_, start| now_ms.saturating_sub(*start) < REPORT_HIGHLIGHT_MS);
+        self.inserted_ms.retain(|_, start| {
+            now_ms.saturating_sub(*start) < (theme::ANIM_CARD * 1000.0).round() as u64
+        });
+    }
+
+    fn strength(&self, id: &str, now_ms: u64, enabled: bool) -> f32 {
+        if !enabled {
+            return 0.0;
+        }
+        self.active.get(id).map_or(0.0, |start| {
+            report_highlight_envelope(now_ms.saturating_sub(*start))
+        })
+    }
+
+    fn insert_progress(&self, id: &str, now_ms: u64, enabled: bool) -> f32 {
+        if !enabled {
+            return 1.0;
+        }
+        match self.inserted_ms.get(id) {
+            Some(start) => {
+                let dur = (theme::ANIM_CARD * 1000.0).round() as u64;
+                let elapsed = now_ms.saturating_sub(*start);
+                if elapsed >= dur {
+                    1.0
+                } else {
+                    egui::emath::easing::cubic_out(elapsed as f32 / dur as f32)
+                }
+            }
+            None => 1.0,
+        }
+    }
+
+    fn animating(&self) -> bool {
+        !self.active.is_empty() || !self.inserted_ms.is_empty()
+    }
+}
+
+/// 報告卡的動態效果參數（避免函式參數過多）。
+#[derive(Debug, Clone, Copy, Default)]
+struct ReportCardFx {
+    highlight: f32,
+    appear: f32,
+}
+
+/// 新報告高亮包絡線：120ms 淡入至峰值，之後平滑二次方衰減至 2.4 秒歸零（單次、不循環）。
+fn report_highlight_envelope(elapsed_ms: u64) -> f32 {
+    if elapsed_ms >= REPORT_HIGHLIGHT_MS {
+        return 0.0;
+    }
+    let attack = (elapsed_ms as f32 / 120.0).min(1.0);
+    let rest = 1.0 - elapsed_ms as f32 / REPORT_HIGHLIGHT_MS as f32;
+    (attack * rest * rest).clamp(0.0, 1.0)
+}
+
+/// RTS 觀測點不穩定判定（TREM-Lite `rts.ts`）：
+/// 非觸發 → 觸發的上升沿，且上次觸發存在並在 5 分鐘內，回傳本次不穩定起始時間。
+fn update_rts_unstable(
+    last_alert_ms: u64,
+    was_alert: bool,
+    is_alert: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if is_alert
+        && !was_alert
+        && last_alert_ms != 0
+        && now_ms.saturating_sub(last_alert_ms) < RTS_UNSTABLE_WINDOW_MS
+    {
+        Some(now_ms)
+    } else {
+        None
+    }
+}
+
+/// 不穩定橫幅是否仍在 5 分鐘有效期內。
+fn rts_unstable_active(unstable_ms: u64, now_ms: u64) -> bool {
+    unstable_ms != 0 && now_ms.saturating_sub(unstable_ms) < RTS_UNSTABLE_WINDOW_MS
+}
+
+/// 震度方塊單次脈動包絡線，回傳（底色提亮混合比, 外擴白框不透明度, 外擴像素）。
+fn intensity_pulse(elapsed_ms: u64) -> (f32, f32, f32) {
+    if elapsed_ms >= INTENSITY_PULSE_MS {
+        return (0.0, 0.0, 0.0);
+    }
+    let t = elapsed_ms as f32 / INTENSITY_PULSE_MS as f32;
+    let rest = 1.0 - t;
+    (
+        rest * rest * 0.14,
+        rest.powf(1.4) * 0.85,
+        5.0 * (1.0 - rest * rest),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BannerIcon {
+    WifiOff,
+    AlertTriangle,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BannerBody<'a> {
+    Lines([&'a str; 2]),
+    Wrapped(&'a str),
+}
+
+struct BannerSpec<'a> {
+    icon: BannerIcon,
+    accent: Color32,
+    title: &'a str,
+    body: BannerBody<'a>,
+    closable: bool,
+}
+
+fn banner_close_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(
+        pos2(rect.max.x - 2.5 - 15.0, rect.min.y + 20.0),
+        Vec2::splat(22.0),
+    )
+}
+
+/// 畫一張右上警示橫幅：實心灰階雙層（`PANEL` 外殼＋深灰黑外框＋`DETAIL` 內底），
+/// 實色不透明、無玻璃半透明、無陰影光暈；`rect` 固定 84px 高，進退場由呼叫端 clip 高度控制。
+fn paint_banner(painter: &egui::Painter, rect: Rect, spec: &BannerSpec<'_>, close_hot: bool) {
+    let radius = CornerRadius::same(8);
+    painter.rect_filled(rect, radius, theme::PANEL);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.5, theme::mix(theme::BLACK, theme::PANEL, 0.25)),
+        egui::StrokeKind::Outside,
+    );
+    let inner = rect.shrink(2.5);
+    painter.rect_filled(inner, CornerRadius::same(6), theme::DETAIL);
+
+    let icon_rect = Rect::from_min_size(
+        pos2(inner.min.x + 10.0, inner.min.y + 5.0),
+        Vec2::splat(25.0),
+    );
+    match spec.icon {
+        BannerIcon::WifiOff => paint_wifi_off_icon(painter, icon_rect.center(), spec.accent),
+        BannerIcon::AlertTriangle => {
+            paint_alert_triangle_icon(painter, icon_rect.center(), spec.accent);
+        }
+    }
+    painter.text(
+        pos2(icon_rect.max.x + 8.0, icon_rect.center().y),
+        Align2::LEFT_CENTER,
+        spec.title,
+        theme::bold(15.0),
+        spec.accent,
+    );
+
+    let text_x = inner.min.x + 10.0;
+    let text_top = inner.min.y + 33.0;
+    match spec.body {
+        BannerBody::Lines(lines) => {
+            for (index, line) in lines.iter().enumerate() {
+                painter.text(
+                    pos2(text_x, text_top + index as f32 * 21.0),
+                    Align2::LEFT_TOP,
+                    *line,
+                    theme::body(14.0),
+                    theme::TEXT,
+                );
+            }
+        }
+        BannerBody::Wrapped(text) => {
+            let text_w = (inner.width() - 20.0).max(40.0);
+            let mut job = egui::text::LayoutJob::simple(
+                text.replace('\n', " ").replace('\r', " "),
+                theme::body(14.0),
+                theme::TEXT,
+                text_w,
+            );
+            job.wrap.max_rows = 2;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let galley = painter.layout_job(job);
+            painter.galley_with_override_text_color(pos2(text_x, text_top), galley, theme::TEXT);
+        }
+    }
+
+    if spec.closable {
+        let center = banner_close_rect(rect).center();
+        let stroke = Stroke::new(1.6, if close_hot { theme::TEXT } else { theme::MUTED });
+        painter.line_segment(
+            [
+                pos2(center.x - 4.0, center.y - 4.0),
+                pos2(center.x + 4.0, center.y + 4.0),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                pos2(center.x - 4.0, center.y + 4.0),
+                pos2(center.x + 4.0, center.y - 4.0),
+            ],
+            stroke,
+        );
+    }
 }
 
 /// 合併伺服器報告清單與既有清單：保留比清單最新一筆還新、且不在清單裡的暫存列
@@ -6456,5 +7233,201 @@ mod tests {
         assert_eq!(anim_time(true, theme::ANIM_HOVER), theme::ANIM_HOVER);
         assert_eq!(anim_time(false, theme::ANIM_HOVER), 0.0);
         assert_eq!(anim_time(false, theme::ANIM_TOGGLE), 0.0);
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn list_row(id: &str, time: u64) -> ReportListItem {
+        ReportListItem {
+            id: id.to_string(),
+            lat: 23.5,
+            lon: 121.2,
+            depth: 12.0,
+            loc: "臺東縣近海".to_string(),
+            mag: 4.5,
+            time,
+            int: Some(3),
+            trem: None,
+            md5: None,
+        }
+    }
+
+    #[test]
+    fn banner_slot_fades_reverses_and_snaps_when_disabled() {
+        let mut slot = BannerSlot::default();
+        assert_eq!(slot.progress(0, true), 0.0);
+
+        slot.update(true, 1_000, true);
+        assert_close(slot.progress(1_000, true), 0.0);
+        assert_close(slot.progress(1_075, true), 0.5);
+        assert_close(slot.progress(1_150, true), 1.0);
+        assert!(slot.is_animating(1_149, true));
+        assert!(!slot.is_animating(1_150, true));
+
+        // 淡入中途反轉為退場：位置必須連續，再反轉回淡入也連續。
+        slot.update(false, 1_075, true);
+        assert_close(slot.progress(1_075, true), 0.5);
+        assert_close(slot.progress(1_150, true), 0.25);
+        slot.update(true, 1_150, true);
+        assert_close(slot.progress(1_150, true), 0.25);
+        assert_close(slot.progress(1_225, true), 0.25 + 0.75 * 0.5);
+
+        slot.update(false, 2_000, false);
+        assert_close(slot.progress(2_000, false), 0.0);
+        assert!(!slot.is_animating(2_000, false));
+        slot.update(true, 2_010, false);
+        assert_close(slot.progress(2_010, false), 1.0);
+    }
+
+    #[test]
+    fn color_transition_blends_and_respects_switch() {
+        let mut transition = ColorTransition::new(theme::SURFACE);
+        assert!(transition.update(theme::EEW_WARN, 1_000, true));
+        assert_eq!(transition.value(1_000, true), theme::SURFACE);
+        assert_eq!(transition.value(1_150, true), theme::EEW_WARN);
+        assert!(!transition.update(theme::EEW_WARN, 1_200, true));
+
+        let animating_now = transition.update(theme::EEW_ALERT, 2_000, false);
+        assert!(!animating_now);
+        assert_eq!(transition.value(2_000, false), theme::EEW_ALERT);
+        assert!(!transition.update(theme::EEW_ALERT, 2_050, true));
+    }
+
+    #[test]
+    fn rts_unstable_triggers_on_rising_edge_within_five_minutes() {
+        // 首次觸發（無上次紀錄）不算不穩定。
+        assert_eq!(update_rts_unstable(0, false, true, 10_000), None);
+        // 連續觸發中不觸發；非 alert 幀也不觸發。
+        assert_eq!(update_rts_unstable(10_000, true, true, 11_000), None);
+        assert_eq!(update_rts_unstable(10_000, false, false, 12_000), None);
+
+        // 5 分鐘內再次由非觸發轉觸發 → 觸發不穩定。
+        let edge = 10_000 + RTS_UNSTABLE_WINDOW_MS - 1;
+        assert_eq!(update_rts_unstable(10_000, false, true, edge), Some(edge));
+        // 剛好滿 5 分鐘 → 超過窗口。
+        assert_eq!(
+            update_rts_unstable(10_000, false, true, 10_000 + RTS_UNSTABLE_WINDOW_MS),
+            None
+        );
+
+        assert!(!rts_unstable_active(0, 100));
+        assert!(rts_unstable_active(50_000, 50_000));
+        assert!(rts_unstable_active(
+            50_000,
+            50_000 + RTS_UNSTABLE_WINDOW_MS - 1
+        ));
+        assert!(!rts_unstable_active(
+            50_000,
+            50_000 + RTS_UNSTABLE_WINDOW_MS
+        ));
+    }
+
+    #[test]
+    fn report_highlights_seed_then_highlight_once_and_expire() {
+        let mut h = ReportHighlights::default();
+        h.apply_list(&[list_row("a", 8_000), list_row("b", 7_000)], 10_000, true);
+        assert!(h.seeded);
+        assert!(!h.animating(), "首份清單只建立基準，不高亮也不展開");
+
+        // 串流新報告立即高亮與展開。
+        h.apply_stream("c", 20_000, 0, 20_000, true);
+        assert!(h.animating());
+        assert!(h.strength("c", 20_120, true) > 0.85);
+        assert_close(h.insert_progress("c", 20_000, true), 0.0);
+        assert_close(h.insert_progress("c", 20_200, true), 1.0);
+
+        // 同 ID 後續版本（reason 1）不重設開始時間。
+        h.apply_stream("c", 20_000, 1, 20_500, true);
+        assert_close(h.strength("c", 20_000 + REPORT_HIGHLIGHT_MS, true), 0.0);
+
+        // 後續清單：新的且 < 48h 才高亮；超過 48h 的清單列只登記不高亮。
+        let old_time = 50_000 - REPORT_FRESH_MS - 1;
+        h.apply_list(
+            &[
+                list_row("d", 50_000),
+                list_row("stale", old_time),
+                list_row("a", 8_000),
+            ],
+            50_000,
+            true,
+        );
+        assert!(h.strength("d", 50_120, true) > 0.8);
+        assert_eq!(h.strength("stale", 50_120, true), 0.0);
+        assert_eq!(h.strength("a", 50_120, true), 0.0);
+        assert!(h.seen.contains("stale"));
+    }
+
+    #[test]
+    fn report_highlights_stream_survives_first_http_list_and_maintenance_skip() {
+        let mut h = ReportHighlights::default();
+        // SSE 先到、首份 HTTP 清單後到：串流高亮保留，首份清單其他舊列不高亮。
+        h.apply_stream("sse1", 1_000, 0, 2_000, true);
+        h.apply_list(
+            &[list_row("sse1", 1_000), list_row("old", 900)],
+            2_100,
+            true,
+        );
+        assert!(h.strength("sse1", 2_120, true) > 0.8);
+        assert_eq!(h.strength("old", 2_120, true), 0.0);
+
+        // reason 3 且超過 48h 的維護重發：忽略且不佔 seen 名額；新鮮的 reason 3 正常處理。
+        let now = 10 * REPORT_FRESH_MS;
+        h.apply_stream("maint", now - REPORT_FRESH_MS - 1_000, 3, now, true);
+        assert!(!h.seen.contains("maint"));
+        assert_eq!(h.strength("maint", now + 120, true), 0.0);
+        h.apply_stream("maint-fresh", now - 60_000, 3, now, true);
+        assert!(h.seen.contains("maint-fresh"));
+
+        // 關閉動畫時不高亮、不展開。
+        h.apply_stream("quiet", now + 100_000, 0, now + 100_000, false);
+        assert_eq!(h.strength("quiet", now + 100_120, false), 0.0);
+        assert_close(h.insert_progress("quiet", now + 100_000, false), 1.0);
+        assert!(!h.animating());
+    }
+
+    #[test]
+    fn report_highlights_seen_cap_is_bounded() {
+        let mut h = ReportHighlights::default();
+        for i in 0..(REPORT_SEEN_LIMIT + 30) {
+            h.remember(&format!("id{i}"));
+        }
+        assert_eq!(h.seen.len(), REPORT_SEEN_LIMIT);
+        assert_eq!(h.order.len(), REPORT_SEEN_LIMIT);
+        assert!(!h.seen.contains("id0"));
+        assert!(h.seen.contains(&format!("id{}", REPORT_SEEN_LIMIT + 29)));
+    }
+
+    #[test]
+    fn envelope_and_pulse_shapes_are_single_shot() {
+        assert_close(report_highlight_envelope(0), 0.0);
+        assert!(report_highlight_envelope(120) > 0.85);
+        assert!(report_highlight_envelope(200) > report_highlight_envelope(1_000));
+        assert!(report_highlight_envelope(1_000) > report_highlight_envelope(2_000));
+        assert!(report_highlight_envelope(REPORT_HIGHLIGHT_MS - 1) > 0.0);
+        assert_close(report_highlight_envelope(REPORT_HIGHLIGHT_MS), 0.0);
+        assert_close(report_highlight_envelope(99_999), 0.0);
+
+        let (lift0, ring0, expand0) = intensity_pulse(0);
+        assert!(lift0 > 0.1 && ring0 > 0.8);
+        assert_close(expand0, 0.0);
+        let (lift_mid, _, expand_mid) = intensity_pulse(INTENSITY_PULSE_MS / 2);
+        assert!(lift_mid > 0.0 && lift_mid < lift0);
+        assert!(expand_mid > 0.0);
+        assert_eq!(intensity_pulse(INTENSITY_PULSE_MS), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn banner_close_rect_sits_in_top_right_corner() {
+        let rect = Rect::from_min_size(pos2(700.0, 30.0), Vec2::new(214.0, BANNER_H));
+        let close = banner_close_rect(rect);
+        assert!(close.left() > rect.left());
+        assert!(close.right() < rect.right());
+        assert!(close.top() > rect.top());
+        assert!(close.bottom() < rect.center().y);
     }
 }

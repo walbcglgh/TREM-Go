@@ -152,6 +152,8 @@ pub const ANIM_HOVER: f32 = 0.12;
 pub const ANIM_PRESS: f32 = 0.06;
 /// 開關撥桿、分頁選取、箭頭方向等狀態切換。
 pub const ANIM_TOGGLE: f32 = 0.16;
+/// 卡片底色與位置過渡（報告卡選取、新卡插入讓位、事件卡標題換色）。
+pub const ANIM_CARD: f32 = 0.15;
 
 /// 右側資訊欄底板圓角。
 pub const RADIUS_PANEL: CornerRadius = CornerRadius::same(14);

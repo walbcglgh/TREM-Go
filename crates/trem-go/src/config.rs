@@ -154,7 +154,7 @@ pub struct BehaviorConfig {
     /// 字體與介面整體縮放比例（1.0 = 100%，範圍 0.8–2.0）。
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
-    /// 介面動畫：按鈕懸停、按下、開關與選取切換的平滑過渡（關閉後直接切換）。
+    /// 介面動畫：按鈕與卡片過渡、新報告高亮、震度脈動與警示橫幅進退場（關閉後直接切換）。
     #[serde(default = "default_true")]
     pub animations: bool,
     /// 地圖地形暈渲（預設標準；關閉時不載入貼圖、釋放顯示記憶體）。
