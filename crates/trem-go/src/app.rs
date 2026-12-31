@@ -385,6 +385,10 @@ struct ScreenshotJob {
 pub struct TremGo {
     ctx: egui::Context,
     map: Map,
+    /// 預建並就地重用的地圖填色緩衝（縣市恆為 `SURFACE_VARIANT`，鄉鎮依狀態覆寫），避免每幀配置 `Vec`。
+    map_county_colors: Vec<Color32>,
+    map_town_colors: Vec<Color32>,
+    map_town_strokes: Vec<Color32>,
     view: MapView,
     feed: Feed,
     /// TOML 設定檔。
@@ -542,10 +546,16 @@ impl TremGo {
             0
         };
         let notice_text_cache = notice.clone().unwrap_or_default();
+        let map_county_colors = vec![theme::SURFACE_VARIANT; map.counties.districts.len()];
+        let map_town_colors = vec![theme::SURFACE_VARIANT; map.towns.districts.len()];
+        let map_town_strokes = vec![theme::TOWN_OUTLINE; map.towns.districts.len()];
 
         Ok(Self {
             ctx: ctx.clone(),
             map,
+            map_county_colors,
+            map_town_colors,
+            map_town_strokes,
             view: MapView::taiwan(),
             feed,
             config,
@@ -1542,56 +1552,44 @@ impl TremGo {
         self.revision += 1;
     }
 
-    /// 測站的震度級數（沒有讀數回傳 `None`）。
-    fn station_level(&self, id: &str) -> Option<u8> {
-        self.reading.get(id).map(|raw| level_from_float(raw.i))
-    }
-
-    fn county_colors(&self) -> Vec<Color32> {
-        vec![theme::SURFACE_VARIANT; self.map.counties.districts.len()]
-    }
-
-    /// 震度速報中某個鄉鎮的級數。
-    fn shake_level(&self, code: u32) -> Option<u8> {
-        let shake = self.shake.as_ref()?;
-        shake
-            .area
-            .iter()
-            .find_map(|(level, codes)| codes.contains(&code).then_some(*level))
-    }
-
-    /// 鄉鎮的填色與邊框色 —— 有 EEW 時依預估震度上色，CWA 公布的區域加白框。
-    fn town_style(&self) -> (Vec<Color32>, Option<Vec<Color32>>) {
-        let count = self.map.towns.districts.len();
-        let Some(eew) = self.board.current(self.now_ms()) else {
-            let mut colors = vec![theme::SURFACE_VARIANT; count];
-            if self.shake_overlay_active() {
-                for (index, district) in self.map.towns.districts.iter().enumerate() {
-                    let Some(code) = district.code else {
-                        continue;
-                    };
-                    if let Some(level) = self.shake_level(code) {
-                        colors[index] = theme::INTENSITY[level.min(9) as usize];
-                    }
+    /// 把鄉鎮的填色與邊框色寫進預建緩衝 —— 有 EEW 時依預估震度上色，CWA 公布的區域加白框；
+    /// 無 EEW 時維持灰底，若震度速報地圖覆蓋仍在 7.5 秒內則疊上速報震度色。
+    /// 回傳 `true` 表示這幀使用自訂鄉鎮邊框色（EEW 白框）。
+    fn update_map_town_style(&mut self) -> bool {
+        let now = self.now_ms();
+        if let Some(eew) = self.board.current(now) {
+            self.map_town_colors.fill(theme::SURFACE_VARIANT);
+            self.map_town_strokes.fill(theme::TOWN_OUTLINE);
+            for (index, district) in self.map.towns.districts.iter().enumerate() {
+                let Some(code) = district.code else {
+                    continue;
+                };
+                let level = eew.level_of(code);
+                if level > 0 {
+                    self.map_town_colors[index] = theme::INTENSITY[level as usize];
+                }
+                if eew.area.contains_key(&code) {
+                    self.map_town_strokes[index] = theme::TEXT;
                 }
             }
-            return (colors, None);
-        };
-        let mut colors = vec![theme::SURFACE_VARIANT; count];
-        let mut strokes = vec![theme::TOWN_OUTLINE; count];
-        for (index, district) in self.map.towns.districts.iter().enumerate() {
-            let Some(code) = district.code else {
-                continue;
-            };
-            let level = eew.level_of(code);
-            if level > 0 {
-                colors[index] = theme::INTENSITY[level as usize];
-            }
-            if eew.area.contains_key(&code) {
-                strokes[index] = theme::TEXT;
+            return true;
+        }
+
+        self.map_town_colors.fill(theme::SURFACE_VARIANT);
+        let show_shake = self.shake_overlay_active();
+        if let Some(shake) = self.shake.as_ref().filter(|_| show_shake) {
+            let table = shake_area_lookup_table(&shake.area);
+            for (index, district) in self.map.towns.districts.iter().enumerate() {
+                let Some(code) = district.code else {
+                    continue;
+                };
+                let level = table.get(code as usize).copied().unwrap_or(0);
+                if level > 0 {
+                    self.map_town_colors[index] = theme::INTENSITY[level.min(9) as usize];
+                }
             }
         }
-        (colors, Some(strokes))
+        false
     }
 
     // ---- 版面 ------------------------------------------------------------
@@ -1614,13 +1612,16 @@ impl TremGo {
         // S 波的漸層填在底圖之下 —— 陸地會被鄉鎮的預估震度蓋住，海面上才看得到。
         self.paint_wave_fills(&painter, rect);
 
-        let county_colors = self.county_colors();
-        let (town_colors, town_strokes) = self.town_style();
+        let has_town_strokes = self.update_map_town_style();
         let eew_active = !self.board.active().is_empty();
         let style = MapStyle {
-            county_colors: &county_colors,
-            town_colors: &town_colors,
-            town_strokes: town_strokes.as_deref(),
+            county_colors: &self.map_county_colors,
+            town_colors: &self.map_town_colors,
+            town_strokes: if has_town_strokes {
+                Some(&self.map_town_strokes)
+            } else {
+                None
+            },
             hide_counties: eew_active,
             force_towns: eew_active,
             hillshade_strength: hillshade_strength(self.config.behavior.map_hillshade),
@@ -1871,7 +1872,8 @@ impl TremGo {
                 continue;
             }
 
-            let fill = match self.station_level(&station.id) {
+            // 上面已查過一次 `reading`，直接重用 `raw`，避免每幀對上千測站多做一次字串 HashMap 查找。
+            let fill = match raw.map(|reading| level_from_float(reading.i)) {
                 Some(level) if level > 0 => theme::INTENSITY[level as usize],
                 _ if station.working => theme::STATION,
                 _ => theme::STATION_OFF,
@@ -5348,27 +5350,58 @@ fn station_place(station: &Station) -> String {
     }
 }
 
+/// 把震度速報的鄉鎮代碼表攤平成直接索引表（`0` 代表未列名），供各鄉鎮 O(1) 查詢。
+///
+/// 依級數 1→9 順序寫入且只填空格，避免像 `HashMap::iter().find_map` 那樣受隨機迭代順序影響。
+fn shake_area_lookup_table(area: &HashMap<u8, Vec<u32>>) -> [u8; 1024] {
+    let mut table = [0u8; 1024];
+    for level in 1u8..=9 {
+        if let Some(codes) = area.get(&level) {
+            for &code in codes {
+                if let Some(slot) = table.get_mut(code as usize).filter(|slot| **slot == 0) {
+                    *slot = level;
+                }
+            }
+        }
+    }
+    table
+}
+
 /// TREM-Lite 的 `shakeLevel`：各測站計測震度依 0.05° 網格取最強，
 /// 超過 0 的部分以 1.5 次方加總再乘 1.4 取整 —— 代表整體搖晃程度（`level`）。
+///
+/// 用單次配置的 `Vec` 依網格整數鍵排序後合併同格最大值，取代原本每秒配置、擴充數次的
+/// `HashMap`（上千次 tuple 雜湊與桶搬移），同時讓後續浮點加總順序固定可重現。
 fn shake_level(points: impl Iterator<Item = (f64, f64, f32)>) -> u32 {
     const CELL: f64 = 0.05;
-    let mut grid: HashMap<(i32, i32), f32> = HashMap::new();
+    let mut cells: Vec<(i32, i32, f32)> = Vec::with_capacity(512);
     for (lon, lat, intensity) in points {
         if !intensity.is_finite() {
             continue;
         }
         let key = ((lon / CELL).floor() as i32, (lat / CELL).floor() as i32);
-        let cell = grid.entry(key).or_insert(f32::NEG_INFINITY);
-        if intensity > *cell {
-            *cell = intensity;
-        }
+        cells.push((key.0, key.1, intensity));
     }
-    let sum: f64 = grid
-        .values()
-        .map(|intensity| f64::from(*intensity))
-        .filter(|intensity| *intensity > 0.0)
-        .map(|intensity| intensity.powf(1.5))
-        .sum();
+    cells.sort_unstable_by_key(|c| (c.0, c.1));
+    let mut sum = 0.0_f64;
+    let mut index = 0;
+    while index < cells.len() {
+        let mut next = index + 1;
+        let mut max_intensity = cells[index].2;
+        while next < cells.len()
+            && cells[next].0 == cells[index].0
+            && cells[next].1 == cells[index].1
+        {
+            if cells[next].2 > max_intensity {
+                max_intensity = cells[next].2;
+            }
+            next += 1;
+        }
+        if max_intensity > 0.0 {
+            sum += f64::from(max_intensity).powf(1.5);
+        }
+        index = next;
+    }
     (sum * 1.4).round() as u32
 }
 
@@ -7248,6 +7281,79 @@ mod tests {
         assert_eq!(shake_level(points.into_iter()), 5);
         assert_eq!(shake_level([(121.0, 23.0, 0.0_f32)].into_iter()), 0);
         assert_eq!(shake_level([(121.0, 23.0, f32::NAN)].into_iter()), 0);
+    }
+
+    /// 排序合併版 `shake_level` 與原本 HashMap 參照實作在大量隨機點集下結果一致。
+    #[test]
+    fn shake_level_matches_hashmap_reference_random() {
+        fn reference_sum(points: &[(f64, f64, f32)]) -> f64 {
+            let mut grid: HashMap<(i32, i32), f32> = HashMap::new();
+            for &(lon, lat, intensity) in points {
+                if !intensity.is_finite() {
+                    continue;
+                }
+                let key = ((lon / 0.05).floor() as i32, (lat / 0.05).floor() as i32);
+                let cell = grid.entry(key).or_insert(f32::NEG_INFINITY);
+                if intensity > *cell {
+                    *cell = intensity;
+                }
+            }
+            grid.values()
+                .map(|intensity| f64::from(*intensity))
+                .filter(|intensity| *intensity > 0.0)
+                .map(|intensity| intensity.powf(1.5))
+                .sum::<f64>()
+                * 1.4
+        }
+
+        fn next_lcg(state: &mut u64) -> u64 {
+            *state = (*state)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state
+        }
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..120 {
+            let count = (next_lcg(&mut seed) % 1800) as usize;
+            let mut points = Vec::with_capacity(count);
+            for _ in 0..count {
+                let r = next_lcg(&mut seed);
+                let kind = r % 20;
+                if kind == 0 {
+                    points.push((121.0, 23.0, f32::NAN));
+                    continue;
+                }
+                if kind == 1 {
+                    points.push((121.0, 23.0, f32::INFINITY));
+                    continue;
+                }
+                // 一半點集中在小範圍（測同格取最大），一半散佈廣泛區域（測排序合併）。
+                let span = if kind < 10 { 1.0 } else { 40.0 };
+                let lon = 120.0 + ((r >> 8) % 1000) as f64 / 1000.0 * span;
+                let lat = 23.0 + ((r >> 20) % 1000) as f64 / 1000.0 * span;
+                let intensity = match r % 7 {
+                    0 => 0.0,
+                    1 => -0.5,
+                    // 非整數小數，避開 sum * 1.4 恰好落在 x.5 取整邊界的可能。
+                    _ => (((r >> 32) % 80) as f32 - 10.0) * 0.11 + 0.37,
+                };
+                points.push((lon, lat, intensity));
+            }
+            let expected = reference_sum(&points);
+            assert_eq!(shake_level(points.iter().copied()), expected.round() as u32);
+        }
+    }
+
+    #[test]
+    fn shake_area_lookup_table_is_deterministic_and_bounded() {
+        let area: HashMap<u8, Vec<u32>> =
+            HashMap::from([(4u8, vec![970, 100]), (2u8, vec![100, 1500])]);
+        let table = shake_area_lookup_table(&area);
+        assert_eq!(table[970], 4);
+        assert_eq!(table[100], 2, "同一代碼若重複出現，取級數較早寫入者");
+        assert_eq!(table[983], 0);
+        assert_eq!(table[0], 0);
     }
 
     #[test]
